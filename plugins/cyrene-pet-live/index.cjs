@@ -204,16 +204,43 @@ function loadConfig(ctx) {
   return next;
 }
 
+/**
+ * 写入配置。
+ *
+ * 事务语义：先算出完整的 next，落盘成功之后才更新内存 cfg。
+ * 落盘失败时内存保持原样，调用方拿到 ok:false——不能把没存住当成已生效。
+ *
+ * 返回：
+ *   ok        这次修改是否已经生效（内存 cfg 是否更新）
+ *   persisted 是否真的写进了存储（重启后还在）
+ *   message   失败原因；完全成功时为空串
+ *   config    实际生效的配置（失败时是旧配置）
+ *
+ * storage 不可用（宿主没给 storage，或没有 set）属于「能生效但存不下」：
+ * ok:true、persisted:false。这时插件照常运行，但结果里明确标出没落盘，
+ * 调用方必须据此如实提示，不能报成「已保存」。
+ * storage.set 抛错属于「连内存都不改」：ok:false、persisted:false。
+ */
 function saveConfig(patch) {
-  cfg = { ...cfg, ...patch };
-  try {
-    if (currentCtx && currentCtx.storage && typeof currentCtx.storage.set === "function") {
-      currentCtx.storage.set("config", cfg);
-    }
-  } catch (e) {
-    log("配置保存失败", e && e.message ? e.message : String(e));
+  const next = { ...cfg, ...(patch && typeof patch === "object" ? patch : {}) };
+
+  if (!currentCtx || !currentCtx.storage || typeof currentCtx.storage.set !== "function") {
+    cfg = next;
+    const message = "宿主没有可用的存储，配置只在本次运行内有效";
+    log("配置未持久化", message, safeJson(patch));
+    return { ok: true, persisted: false, message, config: cfg };
   }
-  return cfg;
+
+  try {
+    currentCtx.storage.set("config", next);
+  } catch (e) {
+    const message = e && e.message ? e.message : String(e);
+    log("配置保存失败", message);
+    return { ok: false, persisted: false, message, config: cfg };
+  }
+
+  cfg = next;
+  return { ok: true, persisted: true, message: "", config: cfg };
 }
 
 function clampNumber(value, min, max, fallback) {
@@ -266,8 +293,9 @@ const SHOTS_KEEP = 20;
 /**
  * 本插件自己生成的截图名：screen-<stamp>.png / self-<stamp>.png。
  *
- * shotDir 可以指向工作区里已有的目录（见 shotsDir 注释），那边还躺着项目自己的图，
- * 所以清理时必须认名字，不能见 .png 就当自己的。
+ * shotDir 可以指向工作区里已有的目录（见 shotsDir 注释），那边还躺着项目自己的图。
+ * 名字只是第二道闸：真正的所有权判断靠下面的截图索引，
+ * 这里负责「形状不对的，连索引都不必查」。
  *
  * 而且不能只认前缀：用户自己的 screen-design.png、self-portrait.png 同样长得像。
  * 这里锚定 stamp() 实际产出的格式 YYYYMMDD-HHmmss-SSS，只放行这个形状的文件名，
@@ -276,6 +304,162 @@ const SHOTS_KEEP = 20;
  * 末尾的可选序号来自 writeShotFile()：同一毫秒并发抓屏会撞名，那里会加 -1、-2 重试。
  */
 const SHOT_NAME_RE = /^(?:screen|self)-\d{8}-\d{6}-\d{3}(?:-\d{1,3})?\.png$/;
+
+/* ------------------------------------------------------- 截图索引 */
+
+/**
+ * 截图索引：只登记「本插件确实写入过」的文件。
+ *
+ * 文件名不是所有权证明。shotDir 可以指向工作区，用户自己的
+ * screen-20261210-120000-123.png 和插件产物同名同格式，
+ * 只按名字清理就会删掉别人的文件，而且不可逆。
+ * 所以落盘时把完整路径记下来，清理时只认索引里的条目；
+ * 索引之外的文件，哪怕名字一模一样，也一律不碰。
+ *
+ * 索引损坏按「一条都不认」处理：这一轮不清理，也不删任何文件。
+ */
+const SHOT_INDEX_NAME = "shots-index.json";
+const SHOT_INDEX_VERSION = 1;
+/** 索引条数上限；超出时优先保留还在等评价的那些。 */
+const SHOT_INDEX_MAX = 500;
+
+function shotIndexFile() {
+  return path.join(dataDir(), SHOT_INDEX_NAME);
+}
+
+/** 统一成绝对路径；失败返回空串，调用方按「不可信」处理。 */
+function normalizeShotPath(target) {
+  try {
+    const raw = String(target == null ? "" : target).trim();
+    if (!raw) return "";
+    return path.resolve(raw);
+  } catch {
+    return "";
+  }
+}
+
+/** Windows 下路径不区分大小写，比较前统一大小写。 */
+function shotPathKey(target) {
+  const full = normalizeShotPath(target);
+  if (!full) return "";
+  return process.platform === "win32" ? full.toLowerCase() : full;
+}
+
+function samePath(a, b) {
+  const left = shotPathKey(a);
+  const right = shotPathKey(b);
+  return !!left && left === right;
+}
+
+/**
+ * 读索引。
+ * ok=false 表示索引不可信（坏了 / 结构不认识），调用方必须跳过清理。
+ */
+function readShotIndex() {
+  let raw = null;
+  try {
+    raw = fs.readFileSync(shotIndexFile(), "utf8");
+  } catch (e) {
+    // 还没抓过图时索引本来就不存在，这是正常情况
+    if (e && e.code === "ENOENT") return { ok: true, entries: [] };
+    log("截图索引读取失败", e && e.message ? e.message : String(e));
+    return { ok: false, entries: [] };
+  }
+
+  let parsed = null;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    log("截图索引不是合法 JSON，这轮不清理");
+    return { ok: false, entries: [] };
+  }
+
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    parsed.version !== SHOT_INDEX_VERSION ||
+    !Array.isArray(parsed.files)
+  ) {
+    log("截图索引结构不认识，这轮不清理");
+    return { ok: false, entries: [] };
+  }
+
+  const entries = [];
+  const seen = new Set();
+  for (const item of parsed.files) {
+    if (!item || typeof item !== "object") continue;
+    const full = normalizeShotPath(item.path);
+    const at = Number(item.at);
+    // path / at 类型不对、时间为负、名字不像插件产物的，一律丢弃
+    if (!full || !Number.isFinite(at) || at <= 0) continue;
+    if (!SHOT_NAME_RE.test(path.basename(full))) continue;
+    const key = shotPathKey(full);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    entries.push({ path: full, at });
+  }
+  return { ok: true, entries };
+}
+
+/** 原子写索引：先写 .tmp 再改名，避免读到写了一半的 JSON。 */
+function writeShotIndex(entries) {
+  const file = shotIndexFile();
+  const tmp = `${file}.tmp`;
+  const body = JSON.stringify({ version: SHOT_INDEX_VERSION, files: entries });
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(tmp, body, "utf8");
+  fs.renameSync(tmp, file);
+}
+
+/**
+ * 索引超过上限时裁剪。
+ * 还在等评价的截图先保住，剩下的按登记时间从新到旧补足名额；
+ * 受保护的条目自己就超过上限时全部保留——宁可索引大一点，也不能清掉待办图。
+ */
+function trimShotIndex(entries, protect = []) {
+  if (entries.length <= SHOT_INDEX_MAX) return entries;
+
+  const protectedKeys = new Set();
+  for (const p of Array.isArray(protect) ? protect : [protect]) {
+    const key = shotPathKey(p);
+    if (key) protectedKeys.add(key);
+  }
+
+  const kept = [];
+  const normal = [];
+  for (const entry of entries) {
+    if (protectedKeys.has(shotPathKey(entry.path))) kept.push(entry);
+    else normal.push(entry);
+  }
+  normal.sort((a, b) => b.at - a.at);
+  const room = Math.max(0, SHOT_INDEX_MAX - kept.length);
+  return kept.concat(normal.slice(0, room)).sort((a, b) => a.at - b.at);
+}
+
+/**
+ * 登记一张刚落盘的截图。
+ * 索引写不进去只记日志：图已经写成功了，不能因为记账失败让调用方以为截图没成。
+ */
+function rememberShot(file) {
+  const full = normalizeShotPath(file);
+  if (!full) return;
+  try {
+    const idx = readShotIndex();
+    if (!idx.ok) {
+      // 坏索引先留个备份，再从空表重建，避免历史记录被无声覆盖
+      try {
+        fs.renameSync(shotIndexFile(), `${shotIndexFile()}.bad-${Date.now()}`);
+      } catch {
+        /* 备份不了就算了，下面照样重建 */
+      }
+    }
+    const entries = (idx.ok ? idx.entries : []).filter((entry) => !samePath(entry.path, full));
+    entries.push({ path: full, at: Date.now() });
+    writeShotIndex(trimShotIndex(entries, unresolvedShotPaths()));
+  } catch (e) {
+    log("截图索引写入失败", e && e.message ? e.message : String(e));
+  }
+}
 
 /**
  * 落盘一张截图，保证文件名唯一。
@@ -292,6 +476,8 @@ function writeShotFile(prefix, png) {
     const file = path.join(dir, i === 0 ? `${base}.png` : `${base}-${i}.png`);
     try {
       fs.writeFileSync(file, png, { flag: "wx" });
+      // 只登记真正写成功的这一张；登记失败不影响本次截图
+      rememberShot(file);
       return file;
     } catch (e) {
       if (e && e.code === "EEXIST") continue;
@@ -319,47 +505,84 @@ function unresolvedShotPaths() {
 /**
  * 只留最近 keep 张截图。
  *
- * protect 可以传单个路径或路径数组；未评价的那些（pendingReview / reviewBacklog）
- * 一律自动保护，不需要调用方逐个记得传。
+ * 候选只来自索引登记过的文件，并且删除前还要过三道闸：
+ *   1. 规范化后的路径必须直接位于当前 shotsDir 内（越界记录只摘掉、不删文件）；
+ *   2. 文件名仍要符合 SHOT_NAME_RE（索引被改坏也不能变成任意删除）；
+ *   3. 受保护的（待评价 / 显式传入）按完整路径比对，一律保留。
+ *
+ * 索引不可信时整轮跳过：宁可这次不清理，也不能误删。
  */
 function pruneShots(keep = SHOTS_KEEP, protect = "") {
   try {
-    const dir = shotsDir();
-    const protectedNames = new Set();
-    for (const p of unresolvedShotPaths()) protectedNames.add(path.basename(String(p)));
+    const dir = normalizeShotPath(shotsDir());
+    if (!dir) return;
+
+    // 完整路径比较：不同目录下可能有同名文件
+    const protectedPaths = [];
+    for (const item of unresolvedShotPaths()) protectedPaths.push(item);
     for (const p of Array.isArray(protect) ? protect : [protect]) {
-      if (p) protectedNames.add(path.basename(String(p)));
+      if (p) protectedPaths.push(p);
     }
 
-    const items = [];
-    let presentProtected = 0;
-    for (const name of fs.readdirSync(dir)) {
-      // 不是本插件生成的图就不碰：删别人的项目图是不可逆的
-      if (!SHOT_NAME_RE.test(name)) continue;
-      if (protectedNames.has(name)) {
-        presentProtected += 1;
-        continue;
-      }
-      const full = path.join(dir, name);
-      let mtime = 0;
-      try {
-        mtime = fs.statSync(full).mtimeMs;
-      } catch {
-        continue;
-      }
-      items.push({ full, mtime });
+    const idx = readShotIndex();
+    if (!idx.ok) {
+      log("截图索引不可用，这轮不清理");
+      return;
     }
+
+    const alive = [];
+    const candidates = [];
+    let presentProtected = 0;
+
+    for (const entry of idx.entries) {
+      const full = normalizeShotPath(entry.path);
+      if (!full) continue;
+
+      // 只处理直接位于当前截图目录内的文件；越界记录摘掉，文件不碰
+      if (!samePath(path.dirname(full), dir)) continue;
+      if (!SHOT_NAME_RE.test(path.basename(full))) continue;
+
+      let stat = null;
+      try {
+        stat = fs.statSync(full);
+      } catch {
+        // 文件已经不在：这条记录失效，摘掉即可
+        continue;
+      }
+      if (!stat.isFile()) continue;
+
+      if (protectedPaths.some((p) => samePath(p, full))) {
+        presentProtected += 1;
+        alive.push(entry);
+        continue;
+      }
+      candidates.push({ entry, full, at: entry.at });
+    }
+
     // 新的排前面；受保护的已经排除，剩下的从第 keep 张开始删
-    items.sort((a, b) => b.mtime - a.mtime);
-    for (const item of items.slice(Math.max(0, keep - presentProtected))) {
+    candidates.sort((a, b) => b.at - a.at);
+    const keepCount = Math.max(0, keep - presentProtected);
+    const survivors = candidates.slice(0, keepCount);
+    const doomed = candidates.slice(keepCount);
+
+    for (const item of doomed) {
       try {
         fs.unlinkSync(item.full);
       } catch {
-        /* 被占用之类，下次再清 */
+        // 被占用之类，下次再清；这条记录继续留着
+        survivors.push(item);
       }
     }
-  } catch {
+
+    const nextIndex = alive.concat(survivors.map((item) => item.entry)).sort((a, b) => a.at - b.at);
+    try {
+      writeShotIndex(trimShotIndex(nextIndex, protectedPaths));
+    } catch (e) {
+      log("截图索引写入失败", e && e.message ? e.message : String(e));
+    }
+  } catch (e) {
     /* 清理失败不影响抓屏 */
+    log("截图清理失败", e && e.message ? e.message : String(e));
   }
 }
 
@@ -540,7 +763,9 @@ async function ensureWindow({ show = true } = {}) {
     const { x, y, width, height } = bounds;
 
     if (width !== rawWidth || height !== rawHeight) {
-      saveConfig({ width, height });
+      // 建窗是主路径：配置存不下只影响下次启动，不能因此拒绝建窗
+      const saved = saveConfig({ width, height });
+      if (!saved.ok) log("窗口尺寸校正没能保存", saved.message);
       log("保存的窗口尺寸超出当前屏幕，已收缩", `${rawWidth}×${rawHeight}`, "→", `${width}×${height}`);
     } else if (x !== wantX || y !== wantY) {
       log("保存的窗口位置不在当前显示器内，已校正", `${wantX},${wantY}`, "→", `${x},${y}`);
@@ -557,7 +782,7 @@ async function ensureWindow({ show = true } = {}) {
       hasShadow: false,
       // 常态必须 resizable:false —— 否则 Windows 会把窗口边缘当成缩放热区，
       // 用户拖她的时候会顺手把窗口拉变形。
-      // 程序改尺寸时由 resizeWindowTo() 临时放开、改完立刻锁回。
+      // 程序改尺寸时由 applyWindowBox() 临时放开、改完立刻锁回。
       resizable: false,
       maximizable: false,
       minimizable: false,
@@ -769,13 +994,11 @@ function clampWindowBounds(x, y, width, height) {
 }
 
 /**
- * 调大小。
- *   scale  整体大小倍数（窗口等比缩放，模型观感跟着变，不裁切）
- *   zoom   只缩模型本体（窗口不变，>1 会略微裁边）
- *   width / height  直接指定窗口尺寸
+ * 算出调大小之后应该是什么配置，不产生任何副作用。
+ * update-config 要把尺寸和其它字段并在同一次落盘里，得先把结果算出来。
  */
-function applySize(patch = {}) {
-  const next = { ...cfg };
+function computeSize(patch = {}, base = cfg) {
+  const next = { ...base };
 
   const scale = Number(patch.scale);
   if (Number.isFinite(scale) && scale > 0) {
@@ -793,18 +1016,77 @@ function applySize(patch = {}) {
   if (patch.zoom != null) next.modelZoom = clampNumber(patch.zoom, 0.3, 2.5, next.modelZoom);
   if (patch.personRatio != null) next.personRatio = clampNumber(patch.personRatio, 0.3, 1, next.personRatio);
 
-  const sizeChanged = Math.round(next.width) !== Math.round(cfg.width) || Math.round(next.height) !== Math.round(cfg.height);
+  const sizeChanged =
+    Math.round(next.width) !== Math.round(base.width) || Math.round(next.height) !== Math.round(base.height);
 
-  saveConfig(next);
+  // 新坐标一起算出来，跟尺寸并进同一次落盘：
+  // 只存尺寸不存位置，重启会按旧坐标配新尺寸摆，她会跳一下甚至跑出屏幕。
+  let box = null;
+  if (sizeChanged) {
+    box = computeWindowBox(next.width, next.height);
+    if (box) {
+      next.x = box.x;
+      next.y = box.y;
+    }
+  }
 
+  return { next, sizeChanged, box };
+}
+
+/**
+ * 调大小。
+ *   scale  整体大小倍数（窗口等比缩放，模型观感跟着变，不裁切）
+ *   zoom   只缩模型本体（窗口不变，>1 会略微裁边）
+ *   width / height  直接指定窗口尺寸
+ *
+ * 配置没存住就什么都不做：不 resize、不广播。否则设置页会画出一个
+ * 重启就消失的尺寸，用户以为生效了。
+ *
+ * 返回里的 ok 只说「配置是否生效」，窗口有没有跟着调整看 resized，
+ * 两者分开报——保存失败和窗口操作失败不是一回事。
+ */
+function applySize(patch = {}) {
+  const { next, sizeChanged, box } = computeSize(patch, cfg);
+  const saved = saveConfig(next);
+
+  if (!saved.ok) {
+    log("调大小失败：配置没能保存", saved.message);
+    return {
+      ok: false,
+      persisted: false,
+      sizeChanged: false,
+      resized: false,
+      message: `配置没能保存：${saved.message}`,
+      config: configSnapshot(),
+    };
+  }
+
+  let resized = false;
+  let resizeError = "";
   if (sizeChanged) {
     rebuildAttempts = 0;
-    resizeWindowTo(cfg.width, cfg.height);
+    try {
+      resized = applyWindowBox(box) !== false;
+    } catch (e) {
+      resized = false;
+      resizeError = e && e.message ? e.message : String(e);
+      log("调整窗口尺寸失败", resizeError);
+    }
+    if (!resized && !resizeError) resizeError = "窗口没开或尺寸调整被拒绝";
   }
+
   broadcastConfig();
 
-  log("调大小", { w: Math.round(cfg.width), h: Math.round(cfg.height), zoom: cfg.modelZoom, sizeChanged });
-  return { ...cfg };
+  log("调大小", { w: Math.round(cfg.width), h: Math.round(cfg.height), zoom: cfg.modelZoom, sizeChanged, resized });
+
+  return {
+    ok: true,
+    persisted: saved.persisted,
+    sizeChanged,
+    resized,
+    message: sizeChanged && !resized ? `配置已保存，但窗口没能调整：${resizeError}` : saved.message,
+    config: configSnapshot(),
+  };
 }
 
 /** 把「临时放开 resizable」的尾巴剪掉，并确保窗口当前不可缩放。 */
@@ -903,9 +1185,15 @@ function placeWindowBox(x, y, width, height) {
   }
 }
 
-/** 重排窗口：右边、底边不动，向左上长，这样她还站在右下角。 */
-function resizeWindowTo(width, height) {
-  if (!isAlive()) return false;
+/**
+ * 新尺寸下窗口应该落在哪：右边、底边不动，向左上长，这样她还站在右下角。
+ * 纯计算，不碰窗口、不写配置；窗口没开返回 null。
+ *
+ * computeSize 要在落盘前就知道新坐标，才能把位置并进同一次写入，
+ * 避免“先存尺寸、再单独补存位置”这两次写。
+ */
+function computeWindowBox(width, height) {
+  if (!isAlive()) return null;
   try {
     const area = workArea();
     const b = win.getBounds();
@@ -916,7 +1204,22 @@ function resizeWindowTo(width, height) {
 
     const x = clampNumber(right - w, area.x, Math.max(area.x, area.x + area.width - w), area.x);
     const y = clampNumber(bottom - h, area.y, Math.max(area.y, area.y + area.height - h), area.y);
+    return { x: Math.round(x), y: Math.round(y), width: w, height: h };
+  } catch (e) {
+    log("计算窗口位置失败", e && e.message ? e.message : String(e));
+    return null;
+  }
+}
 
+/**
+ * 按给定框移动并改尺寸，写完立刻锁回。
+ * 只碰窗口，不写配置——坐标由调用方在落盘时一并带上。
+ */
+function applyWindowBox(box) {
+  if (!box || !isAlive()) return false;
+  const { x, y, width: w, height: h } = box;
+
+  try {
     // 三件事同时成立：
     //   · 常态 resizable:false，用户拖她不会误缩放；
     //   · 但 resizable:false 时 Windows 会吞掉 setBounds 的宽高变化；
@@ -934,10 +1237,6 @@ function resizeWindowTo(width, height) {
     }
 
     win.setBounds({ x: Math.round(x), y: Math.round(y), width: w, height: h }, false);
-    // 位置也要写盘。调用方 applySize 存的是改尺寸之前的 x/y，
-    // 不补这一下，重开插件就按旧坐标配新尺寸摆——她会跳一下，甚至跑出屏幕。
-    cfg = { ...cfg, x: Math.round(x), y: Math.round(y) };
-    saveConfig({ x: cfg.x, y: cfg.y });
 
     // 新尺寸立刻上锁，不等到 160ms 之后——中间的窗口期正是系统能改尺寸的空档
     applySizeGuard(w, h);
@@ -1172,15 +1471,70 @@ function installIpc(ctx) {
     const { ipcMain } = electron();
     removeIpc();
 
-    const add = (name, handler) => {
+    /**
+     * 来源校验。
+     *
+     * 通道名前缀是全局的，宿主里任何渲染进程都能往 plugin:cyrene-pet-live:* 发消息。
+     * 光看「有没有 sender」没有意义：那只是证明了消息来自某个 webContents，
+     * 没证明它是我们自己的窗口。所以一律按对象身份比对，并且窗口必须还活着——
+     * 关掉的窗口留下的 webContents 不能再算数。
+     */
+    const isLiveContents = (contents) => {
+      if (!contents) return false;
+      try {
+        // 老版本 Electron 没有 isDestroyed 时按「存在即有效」处理
+        return typeof contents.isDestroyed === "function" ? !contents.isDestroyed() : true;
+      } catch {
+        return false;
+      }
+    };
+
+    /** 只接受当前存活桌宠窗口的 webContents。 */
+    const fromPet = (event) => {
+      if (!event || !event.sender) return false;
+      if (!win || win.isDestroyed()) return false;
+      const contents = win.webContents;
+      if (!isLiveContents(contents)) return false;
+      return event.sender === contents;
+    };
+
+    /** 设置面板与右键快捷面板共用同一套通道，任一匹配即可。 */
+    const fromPanel = (event) => {
+      if (!event || !event.sender) return false;
+      for (const candidate of [panel, miniPanel]) {
+        if (!candidate || candidate.isDestroyed()) continue;
+        if (!isLiveContents(candidate.webContents)) continue;
+        if (event.sender === candidate.webContents) return true;
+      }
+      return false;
+    };
+
+    /**
+     * 注册入口都强制要求声明来源。
+     * 不传 allow 视为写错了，直接不注册——宁可这条通道没反应，
+     * 也不能因为漏写参数就变成谁都能调。
+     */
+    const add = (name, handler, allow) => {
       const channel = ch(name);
+      if (typeof allow !== "function") {
+        log("IPC 通道未声明来源，已跳过注册", name);
+        return;
+      }
+      const guarded = (event, ...args) => {
+        if (!allow(event)) {
+          // 只记通道名：不记录 sender id 之类的内部细节
+          log("IPC 来源不合法，已拒绝", name);
+          return;
+        }
+        return handler(event, ...args);
+      };
       try {
         // 插件刷新会清模块缓存：新实例的 ipcHandlers 还是空的，removeIpc() 够不着
         // 旧实例挂上去的监听，直接 on 会让同一条消息被新旧两份闭包各跑一遍。
         // 通道名带插件前缀，先按名字清干净，再挂自己这一份。
         ipcMain.removeAllListeners(channel);
-        ipcMain.on(channel, handler);
-        ipcHandlers.push([channel, handler]);
+        ipcMain.on(channel, guarded);
+        ipcHandlers.push([channel, guarded]);
       } catch (e) {
         log("注册 IPC 失败", channel, e && e.message ? e.message : String(e));
       }
@@ -1192,83 +1546,125 @@ function installIpc(ctx) {
      * 但旧实例注册的 handler 还挂在全局 ipcMain 上——直接 handle 会抛
      * "Attempted to register a second handler"。所以先按通道名强行清一次。
      */
-    const addInvoke = (name, handler) => {
+    const addInvoke = (name, handler, allow) => {
       const channel = ch(name);
+      if (typeof allow !== "function") {
+        log("IPC invoke 通道未声明来源，已跳过注册", name);
+        return;
+      }
+      const guarded = (event, ...args) => {
+        if (!allow(event)) {
+          log("IPC 来源不合法，已拒绝", name);
+          // 明确告诉调用方被拒，不要假装成功
+          return { ok: false, message: "来源不合法" };
+        }
+        return handler(event, ...args);
+      };
       try {
         ipcMain.removeHandler(channel);
       } catch {
         /* 之前没注册过 */
       }
       try {
-        ipcMain.handle(channel, handler);
+        ipcMain.handle(channel, guarded);
         ipcInvokes.push(channel);
       } catch (e) {
         log("注册 invoke 通道失败", channel, e && e.message ? e.message : String(e));
       }
     };
 
-  addInvoke("get-config", () => configSnapshot());
+  addInvoke("get-config", () => configSnapshot(), fromPanel);
 
   addInvoke("update-config", (_event, patch) => {
     if (!patch || typeof patch !== "object") return { ok: false, message: "patch 不是对象" };
 
-    // 尺寸类走 applySize（会搬窗口）
+    // 尺寸类先算出结果（会碰屏幕边界），但不落盘、不动窗口
     const sizeKeys = ["scale", "zoom", "personRatio", "width", "height"];
     const sizePatch = {};
     for (const key of sizeKeys) {
       if (patch[key] != null) sizePatch[key] = patch[key];
     }
-    if (Object.keys(sizePatch).length) applySize(sizePatch);
+    const hasSize = Object.keys(sizePatch).length > 0;
+    const sized = hasSize ? computeSize(sizePatch, cfg) : { next: { ...cfg }, sizeChanged: false, box: null };
 
-    // 读屏类直接写配置，然后重排定时器
-    const watchPatch = {};
-    if (patch.watchEnabled != null) watchPatch.watchEnabled = !!patch.watchEnabled;
-    if (patch.watchNotify != null) watchPatch.watchNotify = !!patch.watchNotify;
-    if (patch.watchEvaluate != null) watchPatch.watchEvaluate = !!patch.watchEvaluate;
+    // 读屏、聊天窗、语音都并到同一份 next 上：一次落盘，不留「一半存住一半没存住」
+    const next = { ...sized.next };
+    const hasWatch = ["watchEnabled", "watchNotify", "watchEvaluate", "watchIntervalSec", "watchWidth", "watchHeight"].some(
+      (key) => patch[key] != null,
+    );
+
+    if (patch.watchEnabled != null) next.watchEnabled = !!patch.watchEnabled;
+    if (patch.watchNotify != null) next.watchNotify = !!patch.watchNotify;
+    if (patch.watchEvaluate != null) next.watchEvaluate = !!patch.watchEvaluate;
     if (patch.watchIntervalSec != null) {
-      watchPatch.watchIntervalSec = Math.round(clampNumber(patch.watchIntervalSec, 30, 3600, cfg.watchIntervalSec));
+      next.watchIntervalSec = Math.round(clampNumber(patch.watchIntervalSec, 30, 3600, cfg.watchIntervalSec));
     }
     if (patch.watchWidth != null) {
-      watchPatch.watchWidth = Math.round(clampNumber(patch.watchWidth, 320, 3840, cfg.watchWidth));
+      next.watchWidth = Math.round(clampNumber(patch.watchWidth, 320, 3840, cfg.watchWidth));
     }
     if (patch.watchHeight != null) {
-      watchPatch.watchHeight = Math.round(clampNumber(patch.watchHeight, 200, 2160, cfg.watchHeight));
+      next.watchHeight = Math.round(clampNumber(patch.watchHeight, 200, 2160, cfg.watchHeight));
     }
 
-    if (Object.keys(watchPatch).length) {
-      saveConfig(watchPatch);
-      scheduleWatch();
-      broadcastConfig();
-    }
-
-    // 聊天窗与语音
-    const mediaPatch = {};
-    if (patch.chatEnabled != null) mediaPatch.chatEnabled = !!patch.chatEnabled;
+    if (patch.chatEnabled != null) next.chatEnabled = !!patch.chatEnabled;
     if (patch.chatHoldSec != null) {
-      mediaPatch.chatHoldSec = Math.round(clampNumber(patch.chatHoldSec, 4, 600, cfg.chatHoldSec));
+      next.chatHoldSec = Math.round(clampNumber(patch.chatHoldSec, 4, 600, cfg.chatHoldSec));
     }
     if (patch.chatMaxMessages != null) {
-      mediaPatch.chatMaxMessages = Math.round(clampNumber(patch.chatMaxMessages, 1, 20, cfg.chatMaxMessages));
+      next.chatMaxMessages = Math.round(clampNumber(patch.chatMaxMessages, 1, 20, cfg.chatMaxMessages));
     }
-    if (patch.voiceEnabled != null) mediaPatch.voiceEnabled = !!patch.voiceEnabled;
-    if (patch.voiceRate != null) mediaPatch.voiceRate = clampNumber(patch.voiceRate, 0.5, 2, cfg.voiceRate);
-    if (patch.voiceVolume != null) mediaPatch.voiceVolume = clampNumber(patch.voiceVolume, 0, 1, cfg.voiceVolume);
-    if (patch.voicePitch != null) mediaPatch.voicePitch = clampNumber(patch.voicePitch, 0.5, 2, cfg.voicePitch);
-    if (patch.voiceName != null) mediaPatch.voiceName = String(patch.voiceName || "").slice(0, 120);
+    if (patch.voiceEnabled != null) next.voiceEnabled = !!patch.voiceEnabled;
+    if (patch.voiceRate != null) next.voiceRate = clampNumber(patch.voiceRate, 0.5, 2, cfg.voiceRate);
+    if (patch.voiceVolume != null) next.voiceVolume = clampNumber(patch.voiceVolume, 0, 1, cfg.voiceVolume);
+    if (patch.voicePitch != null) next.voicePitch = clampNumber(patch.voicePitch, 0.5, 2, cfg.voicePitch);
+    if (patch.voiceName != null) next.voiceName = String(patch.voiceName || "").slice(0, 120);
 
-    if (Object.keys(mediaPatch).length) {
-      saveConfig(mediaPatch);
-      // 用户明确点了静音：单独发一条停止指令，别只靠广播里的 voiceEnabled
-      if (mediaPatch.voiceEnabled === false) stopVoiceNow();
-      broadcastConfig();
+    // 一次落盘。失败就到此为止：窗口、定时器、语音一个都不动，
+    // 否则面板会显示一个重启就还原的配置。
+    const saved = saveConfig(next);
+    if (!saved.ok) {
+      log("更新配置失败：没能保存", saved.message);
+      return {
+        ok: false,
+        persisted: false,
+        message: `配置没能保存：${saved.message}`,
+        // 真实快照：这次一个字段都没生效
+        config: configSnapshot(),
+      };
     }
+
+    // 以下都是配置已存住之后的副作用，逐项记录自己的成败，别混成一个 ok
+    const warnings = [];
+    if (saved.persisted === false) warnings.push("宿主存储不可用，配置只在本次运行内有效");
+
+    let resized = false;
+    if (sized.sizeChanged) {
+      rebuildAttempts = 0;
+      try {
+        resized = applyWindowBox(sized.box) !== false;
+      } catch (e) {
+        resized = false;
+        log("调整窗口尺寸失败", e && e.message ? e.message : String(e));
+      }
+      if (!resized) warnings.push("尺寸已保存，但窗口没能调整");
+    }
+
+    if (hasWatch) scheduleWatch();
+
+    // 用户明确点了静音：单独发一条停止指令，别只靠广播里的 voiceEnabled
+    if (patch.voiceEnabled === false) stopVoiceNow();
+
+    broadcastConfig();
 
     return {
       ok: true,
+      persisted: saved.persisted,
+      resized,
+      message: warnings.join("；"),
       // 和广播用同一份快照：面板拿到 update 的返回值时也能看到 visible
       config: configSnapshot(),
     };
-  });
+  }, fromPanel);
 
   addInvoke("action", async (_event, name) => {
     const action = String(name || "").toLowerCase();
@@ -1285,33 +1681,35 @@ function installIpc(ctx) {
       const ok = hideWindow();
       return { ok, message: ok ? "" : "窗口本来就没开" };
     }
-    if (action === "click-through-on") {
-      setClickThrough(true);
-      return { ok: true };
-    }
-    if (action === "click-through-off") {
-      setClickThrough(false);
-      return { ok: true };
-    }
+    if (action === "click-through-on") return setClickThrough(true);
+    if (action === "click-through-off") return setClickThrough(false);
     if (action === "reset-position") {
       const w = await ensureWindow();
       if (!w) return { ok: false, message: "窗口没起得来" };
       const area = workArea();
       const x = Math.round(area.x + area.width - cfg.width - 24);
       const y = Math.round(area.y + area.height - cfg.height - 8);
-      try {
-        placeWindowBox(x, y, cfg.width, cfg.height);
-        saveConfig({ x, y });
-        showWindow();
-        return { ok: true };
-      } catch (e) {
-        return { ok: false, message: e && e.message ? e.message : String(e) };
+      // 先把坐标存住再搬窗口：保存失败时人还停在原地，
+      // 不会出现「挪过去了、重启又跳回旧位置」这种半生效状态。
+      const saved = saveConfig({ x, y });
+      if (!saved.ok) {
+        return { ok: false, persisted: false, moved: false, message: `位置没能保存：${saved.message}` };
       }
+      if (!placeWindowBox(x, y, cfg.width, cfg.height)) {
+        return {
+          ok: false,
+          persisted: saved.persisted,
+          moved: false,
+          message: "位置已保存，但移动窗口失败",
+          config: configSnapshot(),
+        };
+      }
+      showWindow();
+      return { ok: true, persisted: saved.persisted, moved: true, config: configSnapshot() };
     }
     if (action === "reset-size") {
-      applySize({ scale: 1, zoom: 1 });
       // 面板拿到返回值会直接重画：给完整快照，别让它把「桌宠没开」「v?」画出来
-      return { ok: true, config: configSnapshot() };
+      return applySize({ scale: 1, zoom: 1 });
     }
     if (action === "watch-now") {
       // manual: 用户主动点的，读屏开关关着也照抓、照建待办
@@ -1351,7 +1749,7 @@ function installIpc(ctx) {
       return { ok: true };
     }
     return { ok: false, message: "不认识的 action：" + action };
-  });
+  }, fromPanel);
 
   add("drag-start", () => {
     if (!isAlive()) return;
@@ -1361,7 +1759,7 @@ function installIpc(ctx) {
     const b = win.getBounds();
     // 把起始宽高一并记下来，拖动全程都按这一组尺寸写回去
     dragging = { wx: b.x, wy: b.y, ww: b.width, wh: b.height };
-  });
+  }, fromPet);
 
   add("drag-move", (_event, dx, dy) => {
     if (!isAlive() || !dragging) return;
@@ -1382,7 +1780,7 @@ function installIpc(ctx) {
     } catch {
       /* 忽略 */
     }
-  });
+  }, fromPet);
 
   add("drag-end", () => {
     const drag = dragging;
@@ -1400,7 +1798,9 @@ function installIpc(ctx) {
       }
 
       const [x, y] = win.getPosition();
-      saveConfig({ x, y });
+      // 拖动是用户手已经做完的动作，存不下来只影响下次启动；记日志，不打断
+      const savedPos = saveConfig({ x, y });
+      if (!savedPos.ok) log("拖动结束后位置没能保存", savedPos.message);
 
       // Windows 有时会在松开鼠标后异步再调一次窗口框，80ms 后补一道校验
       if (drag) {
@@ -1412,7 +1812,8 @@ function installIpc(ctx) {
             if (Math.abs(after.width - drag.ww) > 1 || Math.abs(after.height - drag.wh) > 1) {
               log("拖动结束后尺寸又变了，再恢复一次", after.width, after.height, "→", drag.ww, drag.wh);
               placeWindowBox(after.x, after.y, drag.ww, drag.wh);
-              saveConfig({ x: after.x, y: after.y });
+              const patched = saveConfig({ x: after.x, y: after.y });
+              if (!patched.ok) log("拖动校正后位置没能保存", patched.message);
             }
           } catch {
             /* 忽略 */
@@ -1422,33 +1823,27 @@ function installIpc(ctx) {
     } catch {
       /* 忽略 */
     }
-  });
+  }, fromPet);
 
   add("log", (_event, ...args) => {
     log("renderer:", ...args.map((a) => (typeof a === "string" ? a : safeJson(a))));
-  });
+  }, fromPet);
 
   // 右键她：在鼠标位置弹简版设置
   add("context-menu", (_event, at) => {
     void ensureMiniPanel(at || null);
-  });
+  }, fromPet);
 
   // 渲染层脚本就绪：把当前配置推一遍，免得它用默认值跑
-  add("ready", (event) => {
+  // 来源校验由 fromPet 统一把住：不是桌宠页面的 ready 不进来，
+  // pageReady / 补发队列 / 配置广播这些副作用一个都不会发生。
+  add("ready", () => {
     // 这一下才算「页面真的在听」：renderer 顶层已经挂完监听并发出 ready。
     // 之前排队的 say / play 现在补发，再推一份最新配置。
-    if (
-      event &&
-      event.sender &&
-      win &&
-      !win.isDestroyed() &&
-      event.sender === win.webContents
-    ) {
-      pageReady = true;
-      flushPendingSends();
-    }
+    pageReady = true;
+    flushPendingSends();
     broadcastConfig();
-  });
+  }, fromPet);
   } catch (e) {
     // 拿不到 electron / ipcMain 时也別让整个插件挂掉：工具和窗口还能用
     log("installIpc 失败", e && e.message ? e.message : String(e));
@@ -1524,21 +1919,50 @@ function play(name) {
   return sendToPet(ch("play"), { name: String(name || "random") });
 }
 
+/**
+ * 切鼠标穿透。
+ *
+ * 先存配置再切窗口：存不下就原样返回，穿透状态一个字节都不动。
+ * 否则会出现「面板显示已开、实际没开，重启还对不上」这种双重错位。
+ */
 function setClickThrough(on) {
   const next = !!on;
-  saveConfig({ clickThrough: next });
+  const saved = saveConfig({ clickThrough: next });
+  if (!saved.ok) {
+    log("切鼠标穿透失败：配置没能保存", saved.message);
+    return {
+      ok: false,
+      persisted: false,
+      applied: false,
+      message: `配置没能保存：${saved.message}`,
+      config: configSnapshot(),
+    };
+  }
+
+  let applied = false;
+  let applyError = "";
   if (isAlive()) {
     try {
       win.setIgnoreMouseEvents(next, { forward: true });
       sendToPet(ch("click-through"), { on: next });
-    } catch {
-      /* 忽略 */
+      applied = true;
+    } catch (e) {
+      applyError = e && e.message ? e.message : String(e);
+      log("切换鼠标穿透失败", applyError);
     }
   }
+
   // 设置面板也得跟着变：它按旧的 .on 状态决定下次点发送 on 还是 off，
   // 不广播的话首次点击只会重复已经生效的值，看起来像点不动。
   broadcastConfig();
-  return next;
+
+  return {
+    ok: true,
+    persisted: saved.persisted,
+    applied,
+    message: applied || !isAlive() ? saved.message : `配置已保存，但穿透状态没切成功：${applyError}`,
+    config: configSnapshot(),
+  };
 }
 
 /* ------------------------------------------------------------ 截图 */
@@ -1767,6 +2191,18 @@ function clearReview(path) {
     broadcastConfig();
     return true;
   }
+
+  // 没进待办队列，但它就是 lastShot 那一张：
+  // watchEvaluate 关掉、watchNotify 还开着时会走到这里——只有普通提醒，不建 pendingReview。
+  // 助手照样会读图、照样说了话，这时必须把完成记号补上，
+  // 否则 Prompt Provider 的普通提醒分支会每轮继续推同一个路径，反复读图重复发言。
+  if (lastShot && lastShot.path === target) {
+    log("读屏评价已完成（普通提醒）", target);
+    markShotReviewed(target);
+    broadcastConfig();
+    return true;
+  }
+
   return false;
 }
 
@@ -2167,11 +2603,15 @@ function buildTools() {
           if (w) await new Promise((r) => setTimeout(r, 600));
         }
 
-        const next = applySize({ scale: a.scale, zoom: a.zoom, width: a.width, height: a.height });
+        const result = applySize({ scale: a.scale, zoom: a.zoom, width: a.width, height: a.height });
+        if (!result.ok) return `调大小失败：${result.message}`;
+
         const s = sizeSummary();
         const lines = [`窗口：${s.width}×${s.height}`, `整体大小：${Math.round(s.scale * 100)}%`];
-        if (a.zoom != null) lines.push(`模型缩放：${Math.round(next.modelZoom * 100)}%`);
+        if (a.zoom != null) lines.push(`模型缩放：${Math.round(result.config.modelZoom * 100)}%`);
         if (!isAlive()) lines.push("（桌宠窗口现在没开，设置已存，下次打开生效）");
+        else if (result.sizeChanged && !result.resized) lines.push("（配置已保存，但窗口没能即时调整）");
+        if (!result.persisted) lines.push("（没能写入存储，重启后会恢复）");
         return lines.join("\n");
       },
     },
@@ -2222,7 +2662,8 @@ function buildTools() {
         if (a.shotDir != null) patch.shotDir = String(a.shotDir).trim().slice(0, 400);
 
         if (Object.keys(patch).length) {
-          saveConfig(patch);
+          const saved = saveConfig(patch);
+          if (!saved.ok) return `读屏设置没能保存：${saved.message}`;
           scheduleWatch();
           broadcastConfig();
         }
@@ -2272,7 +2713,8 @@ function buildTools() {
         if (a.voiceName != null) patch.voiceName = String(a.voiceName || "").slice(0, 120);
 
         if (Object.keys(patch).length) {
-          saveConfig(patch);
+          const saved = saveConfig(patch);
+          if (!saved.ok) return `语音设置没能保存：${saved.message}`;
           // enabled: false 是明确要求静音，连同正在试听的一起停掉
           if (patch.voiceEnabled === false) stopVoiceNow();
           broadcastConfig();
@@ -2346,30 +2788,30 @@ function buildTools() {
         if (action === "hide") return hideWindow() ? "她先躲起来了。" : "窗口本来就没开。";
 
         if (action === "click-through-on") {
-          setClickThrough(true);
-          return "已切到鼠标穿透：点她、拖她都会穿过去。";
+          const r = setClickThrough(true);
+          if (!r.ok) return `没能切到鼠标穿透：${r.message}`;
+          return r.applied ? "已切到鼠标穿透：点她、拖她都会穿过去。" : "配置已保存，但穿透状态没切成功。";
         }
 
         if (action === "click-through-off") {
-          setClickThrough(false);
-          return "鼠标穿透已关，可以点她、拖她了。";
+          const r = setClickThrough(false);
+          if (!r.ok) return `没能关掉鼠标穿透：${r.message}`;
+          return r.applied ? "鼠标穿透已关，可以点她、拖她了。" : "配置已保存，但穿透状态没切成功。";
         }
 
         if (action === "reset") {
           const w = await ensureWindow();
           if (!w) return "窗口没起得来。";
-          try {
-            // 窗口可能被拖到副屏，按它当前所在的屏放回右下角
-            const area = workArea();
-            const x = Math.round(area.x + area.width - cfg.width - 24);
-            const y = Math.round(area.y + area.height - cfg.height - 8);
-            win.setPosition(x, y);
-            saveConfig({ x, y });
-            showWindow();
-            return "已经放回右下角。";
-          } catch (e) {
-            return "复位失败：" + (e && e.message ? e.message : String(e));
-          }
+          // 窗口可能被拖到副屏，按它当前所在的屏放回右下角
+          const area = workArea();
+          const x = Math.round(area.x + area.width - cfg.width - 24);
+          const y = Math.round(area.y + area.height - cfg.height - 8);
+          // 先存坐标再挪：存不下来就不挪，免得重启又跳回旧位置
+          const saved = saveConfig({ x, y });
+          if (!saved.ok) return `复位失败：位置没能保存（${saved.message}）`;
+          if (!placeWindowBox(x, y, cfg.width, cfg.height)) return "位置已保存，但移动窗口失败。";
+          showWindow();
+          return "已经放回右下角。";
         }
 
         return "不认识的 action：" + action;
