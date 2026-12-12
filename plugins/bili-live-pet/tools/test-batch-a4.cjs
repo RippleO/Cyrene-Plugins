@@ -1744,3 +1744,1138 @@ describe("批 A.4 · 互动引擎 GC 窗口（interact.cjs）", () => {
     assert.equal(engine.__test.hasTimer(), false);
   });
 });
+
+/* ---------------------------------------------------------- A4.2.4 工具 */
+
+/** 找一个当前空着的端口 */
+async function freePort() {
+  const s = net.createServer();
+  await new Promise((resolve) => s.listen(0, "127.0.0.1", resolve));
+  const port = s.address().port;
+  await new Promise((resolve) => s.close(resolve));
+  return port;
+}
+
+/** 这个端口现在能不能绑上：能绑上就说明没人在听 */
+function canBind(port) {
+  return new Promise((resolve) => {
+    const s = net.createServer();
+    s.once("error", () => resolve(false));
+    s.listen(port, "127.0.0.1", () => s.close(() => resolve(true)));
+  });
+}
+
+/** 真的发一次 HTTP 请求，拿状态码 —— 「在监听」不能只看 listen 返回值 */
+function httpStatus(url) {
+  const http = require("node:http");
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, (res) => {
+      res.resume();
+      resolve(res.statusCode);
+    });
+    req.once("error", reject);
+    req.setTimeout(3000, () => req.destroy(new Error("http timeout")));
+  });
+}
+
+/**
+ * A4.2.4 · startLive 的 epoch 捕获时机。
+ *
+ * 缺陷形状：epoch 在 settleClosing / retireTail 这些 await **之后**才读，
+ * 等待期间 stopLive 把 epoch 推上去，恢复后读到的就是新值，基线被重置，
+ * 后面的 `epoch !== session.epoch` 永远相等 → 取消失效、服务照样起来。
+ */
+describe("批 A4.2.4 · startLive 的 epoch 捕获时机", () => {
+  afterEach(async () => {
+    await cleanupPlugin();
+  });
+
+  test("启动卡在 settleClosing 时被 stop：不建服务、不监听、不留 starting", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    PLUGIN.__test.setServerFactory(factory);
+    PLUGIN.__test.setWaitMs({ unregister: TEST_UNREG_WAIT_MS, closeSettle: 800 });
+
+    const port = await freePort();
+    const { ctx } = makePluginCtx({ port });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+
+    // 先有一份服务，再用一个卡住的 close 让它进入「关闭中」
+    const first = await PLUGIN.__test.startLive(session);
+    assert.ok(first, "第一份服务应当起来");
+    assert.equal(log.listenCount, 1);
+
+    const gate = deferred();
+    log.closeGate = gate;
+    const stopping = PLUGIN.__test.stopLive(session);
+    await waitUntil(() => PLUGIN.__test.getRuntime().unclosed.length === 1, "进入关闭中");
+
+    // 从这里起换成真实构造器：被取消的启动一旦建服务就会被计数
+    let created = 0;
+    PLUGIN.__test.setServerFactory((options) => {
+      created += 1;
+      return createRealServer(options);
+    });
+
+    const canceledStart = PLUGIN.__test.startLive(session);
+    await tick(); // 让它停在 settleClosing 的 await 上
+
+    // 关键动作：等待期间 stop
+    const canceling = PLUGIN.__test.stopLive(session);
+
+    log.closeGate = null; // 只放行这一次，别把后面的 close 也卡住
+    gate.resolve();
+    await stopping;
+    await canceling;
+
+    const out = await canceledStart;
+    assert.equal(out, null, "被取消的启动必须返回 null");
+    assert.equal(created, 0, "取消之后不该创建 HTTP 服务");
+    assert.equal(PLUGIN.__test.getRuntime().starting, null, "starting 必须清空");
+    assert.equal(await canBind(port), true, "端口上不该有监听");
+  });
+
+  test("启动卡在 retireTail 时被 stop：不建服务、旧启动也不 listen", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    PLUGIN.__test.setServerFactory(factory);
+
+    const port = await freePort();
+    const { ctx } = makePluginCtx({ port });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+
+    // 用 listen gate 把一次启动卡住：后面 retireTail 会 await 它
+    const listenGate = deferred();
+    log.listenGates.push(listenGate);
+    const gatedStart = PLUGIN.__test.startLive(session);
+    await waitUntil(() => !!PLUGIN.__test.getRuntime().starting, "启动进入 listen");
+
+    // 这个会话退场：stopLive 会 await 那条挂着的启动 → retireTail 一直 pending
+    const retire = PLUGIN.__test.retireSession(session);
+    await tick();
+
+    let created = 0;
+    PLUGIN.__test.setServerFactory((options) => {
+      created += 1;
+      return createRealServer(options);
+    });
+
+    const canceledStart = PLUGIN.__test.startLive(session);
+    await tick(); // 此刻应当停在 await retireTail
+    assert.equal(created, 0, "还没过 retireTail 就不该建服务");
+
+    // 关键动作：等待期间 stop。这里不能 await —— stopLive 会等那条挂着的启动，
+    // 直接 await 就把自己锁在 listenGate 前面了
+    const canceling = PLUGIN.__test.stopLive(session);
+
+    listenGate.resolve();
+    await canceling;
+    await retire;
+    const gated = await gatedStart;
+    const out = await canceledStart;
+
+    assert.equal(gated, null, "被取消的旧启动也不能把服务留下");
+    assert.equal(out, null, "被取消的启动必须返回 null");
+    assert.equal(created, 0, "取消之后不该创建 HTTP 服务");
+    assert.equal(PLUGIN.__test.getRuntime().starting, null, "starting 必须清空");
+    assert.equal(await canBind(port), true, "端口上不该有监听");
+  });
+
+  test("同 session 合法并发启动仍然复用同一份真实服务", async () => {
+    const port = await freePort();
+    const { ctx } = makePluginCtx({ port });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+
+    const [a, b] = await Promise.all([
+      PLUGIN.__test.startLive(session),
+      PLUGIN.__test.startLive(session),
+    ]);
+
+    assert.ok(a, "并发启动应当拿到服务");
+    assert.equal(a, b, "同 session 并发启动必须复用同一份");
+
+    // 真的在监听：能收到 HTTP 响应，不只是 listening 标志位
+    assert.equal(a.app.server.listening, true, "服务必须真的在监听");
+    assert.equal(await httpStatus(`http://127.0.0.1:${a.port}/`), 200, "端口上要能真的取到页面");
+
+    await PLUGIN.__test.stopLive(session);
+    assert.equal(await canBind(a.port), true, "关掉之后端口应当可以重新绑定");
+  });
+
+  test("旧 session 的取消不影响新 session 启动", async () => {
+    const port1 = await freePort();
+    const { ctx: ctx1 } = makePluginCtx({ port: port1 });
+    await PLUGIN.register(ctx1);
+    const oldSession = PLUGIN.__test.getSession();
+
+    const first = await PLUGIN.__test.startLive(oldSession);
+    assert.equal(first.app.server.listening, true, "旧会话的服务要先真的起来");
+
+    const port2 = await freePort();
+    const { ctx: ctx2 } = makePluginCtx({ port: port2 });
+    await PLUGIN.register(ctx2); // 旧会话作废，退场排队
+    const newSession = PLUGIN.__test.getSession();
+    assert.notEqual(oldSession, newSession, "应当换成了新会话");
+
+    const second = await PLUGIN.__test.startLive(newSession);
+    assert.ok(second, "新会话必须能起来");
+    assert.equal(second.session, newSession);
+    assert.equal(second.app.server.listening, true, "新服务必须真的在监听");
+
+    // 旧会话再被停一次：epoch 只会动它自己
+    await PLUGIN.__test.stopLive(oldSession);
+
+    assert.equal(PLUGIN.__test.getRuntime().live, second, "旧会话的 stop 不该关掉新服务");
+    assert.equal(second.app.server.listening, true, "新服务必须还在监听");
+    assert.equal(await httpStatus(`http://127.0.0.1:${second.port}/`), 200, "新服务仍然可访问");
+  });
+});
+
+/**
+ * A4.2.4 · 安装子进程的会话生命周期。
+ *
+ * 缺陷形状：execFile 的句柄被丢掉，unregister 既取消不了也等不到；
+ * 子进程可能在停用之后继续写场景配置，再回报一次安装成功。
+ *
+ * 这里用真实子进程（node -e），不是「已经完成的 Promise 假实现」。
+ */
+describe("批 A4.2.4 · 安装子进程归会话管", () => {
+  /** 本轮起过的所有真实子进程，收尾时兜底杀干净，免得把测试进程拖住 */
+  const spawned = [];
+
+  /** 用真实 node 子进程顶替安装脚本；argv 不影响，只看生命周期 */
+  function spawnScript(script) {
+    return (file, argv, options, cb) => {
+      const child = require("node:child_process").execFile(
+        process.execPath,
+        ["-e", script],
+        options,
+        (err, stdout, stderr) => cb(err, stdout, stderr),
+      );
+      spawned.push(child);
+      return child;
+    };
+  }
+
+  function installTool(ctx) {
+    const tool = ctx.tools.find((t) => t.id === "bili-live-pet_install");
+    assert.ok(tool, "应当注册了 installer 工具");
+    return tool;
+  }
+
+  /**
+   * 子进程是不是真的停了。
+   *
+   * 被 kill 掉的进程 exitCode 是 null、signalCode 才有值（Windows 上是 SIGTERM），
+   * 所以不能只看 exitCode —— 那会把「被信号终止」误判成「还活着」。
+   */
+  function hasExited(child) {
+    return child.exitCode !== null || child.signalCode !== null;
+  }
+
+  afterEach(async () => {
+    // 先兜底杀掉还没退出的子进程，再走常规清理
+    for (const child of spawned.splice(0)) {
+      if (child && child.exitCode === null && !child.killed) {
+        try {
+          child.kill();
+        } catch {
+          /* 已经退出 */
+        }
+      }
+    }
+    PLUGIN.__test.setExecFile(null);
+    PLUGIN.__test.setInstallWaitMs(5000);
+    await cleanupPlugin();
+  });
+
+  test("正常安装仍能成功：真实子进程退出、句柄清零", async () => {
+    const { ctx } = makePluginCtx({ port: 19301 });
+    await PLUGIN.register(ctx);
+    const tool = installTool(ctx);
+
+    PLUGIN.__test.setExecFile(spawnScript('console.log("写入完成: C:/fake/collection.json"); process.exit(0);'));
+
+    const out = await tool.execute({ url: "http://127.0.0.1:8848/", name: "测试源" });
+
+    assert.match(out, /已把它写进直播姬的场景配置/);
+    assert.match(out, /写入完成/);
+    assert.equal(spawned.length, 1, "应当只起了一个子进程");
+    assert.equal(spawned[0].exitCode, 0, "子进程应当正常退出");
+    assert.deepEqual(PLUGIN.__test.getInstallState(), { installs: 0, children: 0 }, "句柄与任务都要释放");
+  });
+
+  test("安装中 unregister：子进程真的退出、结果报取消、不报安装成功", async () => {
+    const { ctx } = makePluginCtx({ port: 19311 });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+    const tool = installTool(ctx);
+
+    // 一直不写配置，就挂着
+    PLUGIN.__test.setExecFile(spawnScript("setTimeout(() => {}, 60000);"));
+
+    const executing = tool.execute({});
+    await waitUntil(() => PLUGIN.__test.getInstallState(session).children === 1, "子进程句柄已登记");
+
+    const child = spawned[0];
+    assert.equal(hasExited(child), false, "此刻子进程还活着");
+
+    const t0 = Date.now();
+    await PLUGIN.unregister();
+    const elapsed = Date.now() - t0;
+
+    assert.equal(hasExited(child), true, "unregister 返回前子进程必须已经退出");
+    assert.equal(PLUGIN.__test.getInstallState(session).children, 0, "句柄必须摘干净");
+    assert.equal(PLUGIN.__test.getInstallState(session).installs, 0, "任务必须摘干净");
+    assert.ok(elapsed < 3000, `取消不该拖满上限，实际 ${elapsed}ms`);
+
+    const out = await executing;
+    assert.match(out, /安装已取消/);
+    // 真实子进程被 kill 时既没打印「准备写入」也没留终止标记，
+    // 父进程拿不到任何证据说它没写，所以只能是「不知道」
+    assert.match(out, /写入状态未知/);
+    assert.doesNotMatch(out, /场景配置没有被这次安装改动/);
+    assert.doesNotMatch(out, /已把它写进直播姬的场景配置/, "取消绝不能报安装成功");
+  });
+
+  test("已经写过场景配置后被取消：明确说清副作用不可回滚", async () => {
+    const { ctx } = makePluginCtx({ port: 19321 });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+    const tool = installTool(ctx);
+
+    // 先打印「写入完成」，然后继续挂着不退出
+    PLUGIN.__test.setExecFile(
+      spawnScript('console.log("写入完成: C:/fake/collection.json"); setTimeout(() => {}, 60000);'),
+    );
+
+    const executing = tool.execute({});
+    await waitUntil(() => PLUGIN.__test.getInstallState(session).children === 1, "子进程句柄已登记");
+    await new Promise((resolve) => setTimeout(resolve, 250)); // 等 stdout 真的出来
+
+    await PLUGIN.unregister();
+
+    const out = await executing;
+    assert.match(out, /安装已取消/);
+    assert.match(out, /已经把场景配置写进去了/, "不可逆的外部写入必须说清楚");
+    assert.match(out, /不会自动回滚/);
+    assert.doesNotMatch(out, /场景配置没有被这次安装改动/, "不能虚报「什么都没写」");
+  });
+
+  test("子进程异常退出：报失败、句柄照样释放", async () => {
+    const { ctx } = makePluginCtx({ port: 19331 });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+    const tool = installTool(ctx);
+
+    PLUGIN.__test.setExecFile(spawnScript('console.error("写配置失败: 找不到场景集合"); process.exit(1);'));
+
+    const out = await tool.execute({});
+
+    assert.match(out, /装进直播姬失败/);
+    assert.match(out, /写配置失败/);
+    assert.equal(spawned[0].exitCode, 1, "子进程应当以 1 退出");
+    assert.equal(PLUGIN.__test.getInstallState(session).installs, 0);
+    assert.equal(PLUGIN.__test.getInstallState(session).children, 0);
+  });
+
+  test("旧会话的取消只杀自己的子进程，不影响新会话的安装", async () => {
+    const { ctx: ctx1 } = makePluginCtx({ port: 19341 });
+    await PLUGIN.register(ctx1);
+    const oldSession = PLUGIN.__test.getSession();
+    const tool1 = installTool(ctx1);
+
+    PLUGIN.__test.setExecFile(spawnScript("setTimeout(() => {}, 60000);"));
+    const oldRun = tool1.execute({});
+    await waitUntil(() => PLUGIN.__test.getInstallState(oldSession).children === 1, "旧会话子进程已起");
+    const oldChild = spawned[0];
+
+    // 先把旧会话收干净：子进程退出后写锁才释放，新会话才有资格装
+    await PLUGIN.unregister(oldSession);
+    assert.equal(hasExited(oldChild), true, "旧会话的子进程必须被取消");
+    assert.equal(PLUGIN.__test.getInstallLock(), null, "旧任务结束后写锁要放开");
+
+    // 换新会话，新会话自己装一次（这次正常成功）
+    const { ctx: ctx2 } = makePluginCtx({ port: 19351 });
+    await PLUGIN.register(ctx2);
+    const newSession = PLUGIN.__test.getSession();
+    const tool2 = installTool(ctx2);
+
+    PLUGIN.__test.setExecFile(spawnScript('console.log("写入完成"); process.exit(0);'));
+    const newOut = await tool2.execute({});
+    const newChild = spawned[1];
+
+    assert.match(newOut, /已把它写进直播姬的场景配置/);
+    assert.equal(newChild.exitCode, 0, "新会话的安装应当正常完成");
+
+    // 旧会话再迟到一次 dispose：只能收它自己那一份，不能碰新会话的子进程
+    await PLUGIN.unregister(oldSession);
+
+    assert.equal(PLUGIN.__test.getInstallState(oldSession).children, 0, "旧会话句柄要清空");
+    assert.equal(newChild.exitCode, 0, "新会话的子进程不得被误杀");
+    assert.equal(PLUGIN.__test.getInstallState(newSession).children, 0, "新会话本来就没有残留");
+
+    const oldOut = await oldRun;
+    assert.match(oldOut, /安装已取消/);
+  });
+});
+
+/**
+ * A4.2.5 · 安装任务停用缺陷。
+ *
+ * 覆盖三块：
+ *   1. 子进程不响应 kill 时，取消超时不能被当成「停用成功」
+ *   2. 工具调用自己要有上限，超时后如实回报、后台继续跟踪
+ *   3. 写入状态三态与同步 callback 的句柄登记边界
+ *
+ * 真实进程部分用真 node 子进程；「不响应 kill」这种在 Windows 上没法靠真进程
+ * 稳定复现，用受控 fake child 测状态机，下面每个用例会注明用的是哪一种。
+ */
+describe("批 A4.2.5 · 安装任务停用与取消超时", () => {
+  const { EventEmitter } = require("node:events");
+  /** 本轮造出来的假子进程，afterEach 统一收掉 */
+  const madeChildren = [];
+
+  /**
+   * 可控假子进程。
+   *
+   * ignoreKill=true 时 kill() 只记录调用、不发事件，用来模拟「杀不掉」。
+   * finish() 手动制造一次正常退出（exit + close）。
+   */
+  function makeFakeChild(options = {}) {
+    const child = new EventEmitter();
+    child.exitCode = options.exitCode === undefined ? null : options.exitCode;
+    child.signalCode = options.signalCode === undefined ? null : options.signalCode;
+    child.killed = false;
+    child.killCalls = 0;
+    child.ignoreKill = options.ignoreKill === true;
+    child.kill = () => {
+      child.killCalls += 1;
+      child.killed = true;
+      if (child.ignoreKill) return true; // 信号发出去了，进程不理
+      child.exitCode = 0;
+      child.emit("exit", 0, null);
+      child.emit("close", 0, null);
+      return true;
+    };
+    child.finish = (code = 0) => {
+      if (child.exitCode !== null) return;
+      child.exitCode = code;
+      child.emit("exit", code, null);
+      child.emit("close", code, null);
+    };
+    madeChildren.push(child);
+    return child;
+  }
+
+  /** 用假子进程顶替 execFile；给了 callbackArgs 就立刻回调一次 */
+  function execWith(child, callbackArgs) {
+    return (file, argv, options, cb) => {
+      child.__cb = cb;
+      if (callbackArgs) cb(...callbackArgs);
+      return child;
+    };
+  }
+
+  /** 带日志捕获的 ctx */
+  function makeLoggedCtx(options = {}) {
+    const { ctx } = makePluginCtx(options);
+    const logs = [];
+    ctx.log = (...a) => logs.push(a.join(" "));
+    return { ctx, logs };
+  }
+
+  function installTool(ctx) {
+    const tool = ctx.tools.find((t) => t.id === "bili-live-pet_install");
+    assert.ok(tool, "应当注册了 installer 工具");
+    return tool;
+  }
+
+  afterEach(async () => {
+    // 先让所有假子进程退出，免得 cleanup 陪它们等超时
+    for (const child of madeChildren.splice(0)) {
+      try {
+        child.finish(0);
+      } catch {
+        /* 已经退出了 */
+      }
+    }
+    PLUGIN.__test.setExecFile(null);
+    PLUGIN.__test.setInstallWaitMs(5000);
+    PLUGIN.__test.setInstallToolWaitMs(45000);
+    await cleanupPlugin();
+  });
+
+  test("子进程不响应 kill：unregister 超时，不宣告成功停用", async () => {
+    const { ctx, logs } = makeLoggedCtx({ port: 19701 });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+    const tool = installTool(ctx);
+
+    PLUGIN.__test.setInstallWaitMs(120);
+    const child = makeFakeChild({ ignoreKill: true });
+    PLUGIN.__test.setExecFile(execWith(child, [null, "准备写入: X", ""]));
+
+    const running = tool.execute({});
+    await waitUntil(() => PLUGIN.__test.getInstallState(session).children === 1, "句柄已登记");
+
+    const t0 = Date.now();
+    const out = await PLUGIN.unregister();
+    const elapsed = Date.now() - t0;
+
+    // 超时了，但 unregister 必须回得来（有上限）
+    assert.ok(elapsed < 2000, `停用不能无限等，实际 ${elapsed}ms`);
+    assert.equal(child.killCalls >= 1, true, "取消时确实发过 kill");
+    assert.equal(out.installs.ok, false, "必须如实报告未收完");
+    assert.equal(out.installs.pending, 1, "还有 1 个任务没结束");
+    assert.equal(out.installs.alive, 1, "子进程还活着");
+
+    // 不能被当成「已停用」
+    const joined = logs.join("\n");
+    assert.match(joined, /停用未完成/, "要明确记录超时");
+    assert.match(joined, /还有 1 个没结束/, "要给出未结束的任务数");
+    assert.doesNotMatch(joined, /\[bili-live-pet\] 已停用/, "超时不能宣告停用完成");
+
+    // 句柄必须还留在跟踪集合里，不能因为超时就当它没了
+    assert.deepEqual(PLUGIN.__test.getInstallState(session), { installs: 1, children: 1 });
+
+    running.catch(() => {});
+  });
+
+  test("超时后子进程真退出：集合自动清理，工具调用不会再报成功", async () => {
+    const { ctx } = makeLoggedCtx({ port: 19711 });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+    const tool = installTool(ctx);
+
+    PLUGIN.__test.setInstallWaitMs(100);
+    PLUGIN.__test.setInstallToolWaitMs(100);
+    const child = makeFakeChild({ ignoreKill: true });
+    PLUGIN.__test.setExecFile(execWith(child, [null, "准备写入: X", ""]));
+
+    const out = await tool.execute({});
+    // 工具没有卡死，并且如实说「还没结束」
+    assert.match(out, /安装还没有结束/);
+    assert.match(out, /无法确认/);
+    assert.doesNotMatch(out, /已把它写进直播姬的场景配置/);
+    assert.equal(PLUGIN.__test.getInstallTasks(session)[0].waitTimedOut, true, "标记了超时");
+    assert.deepEqual(PLUGIN.__test.getInstallState(session), { installs: 1, children: 1 });
+
+    // 后来子进程自己退出了
+    child.finish(0);
+    await waitUntil(() => PLUGIN.__test.getInstallState(session).installs === 0, "任务自动收尾");
+
+    assert.deepEqual(PLUGIN.__test.getInstallState(session), { installs: 0, children: 0 });
+    // 已经返回的调用不会因为这次退出又冒出一个成功
+    assert.match(out, /安装还没有结束/);
+  });
+
+  test("工具 execute 在自己的上限到达后返回，不永久挂起", async () => {
+    const { ctx } = makeLoggedCtx({ port: 19721 });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+    const tool = installTool(ctx);
+
+    PLUGIN.__test.setInstallToolWaitMs(120);
+    // 永不 close、也不响应 kill 的受控替身
+    const child = makeFakeChild({ ignoreKill: true });
+    PLUGIN.__test.setExecFile(execWith(child));
+
+    const t0 = Date.now();
+    const out = await tool.execute({});
+    const elapsed = Date.now() - t0;
+
+    assert.ok(elapsed < 2000, `工具调用必须在自己的上限内返回，实际 ${elapsed}ms`);
+    assert.match(out, /安装还没有结束/);
+    assert.match(out, /还在后台跑着/, "要说清后台没被清理");
+    assert.match(out, /没有被取消/, "没被杀掉就不能说取消");
+    assert.equal(PLUGIN.__test.getInstallState(session).children, 1, "句柄仍受跟踪");
+  });
+
+  test("写入状态未知时不得说「没有改动」", async () => {
+    const { ctx } = makeLoggedCtx({ port: 19731 });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+    const tool = installTool(ctx);
+
+    PLUGIN.__test.setInstallWaitMs(120);
+    // 已经进了写盘阶段（打印过「准备写入」），随后挂住——状态无法确认
+    const child = makeFakeChild();
+    PLUGIN.__test.setExecFile(execWith(child, [null, "备份: b\n准备写入: X", ""]));
+
+    const running = tool.execute({});
+    await waitUntil(() => PLUGIN.__test.getInstallState(session).children === 1, "句柄已登记");
+
+    await PLUGIN.unregister(); // kill 成功，child.finish 会触发
+    const out = await running;
+
+    assert.match(out, /安装已取消/);
+    assert.match(out, /写入状态未知/, "判不出来就要说不知道");
+    assert.doesNotMatch(out, /场景配置没有被这次安装改动/, "不能把未知说成没改动");
+  });
+
+  test("没进写盘阶段才允许说「没有改动」", async () => {
+    const { ctx } = makeLoggedCtx({ port: 19741 });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+    const tool = installTool(ctx);
+
+    PLUGIN.__test.setInstallWaitMs(120);
+    const child = makeFakeChild();
+    // 子进程正常退到写盘之前，并留下终止标记：这是唯一能证明「没动原文件」的证据
+    PLUGIN.__test.setExecFile(execWith(child, [null, "场景集合: X\n阶段结束: backup", ""]));
+
+    const running = tool.execute({});
+    await waitUntil(() => PLUGIN.__test.getInstallState(session).children === 1, "句柄已登记");
+
+    await PLUGIN.unregister();
+    const out = await running;
+
+    assert.match(out, /安装已取消/);
+    assert.match(out, /场景配置没有被这次安装改动/, "确实没写盘时才这么说");
+  });
+
+  test("正常停用会输出停用日志，且不依赖已清空的 currentCtx", async () => {
+    const { ctx, logs } = makeLoggedCtx({ port: 19751 });
+    await PLUGIN.register(ctx);
+
+    await PLUGIN.unregister();
+
+    const joined = logs.join("\n");
+    assert.match(joined, /已停用/, "正常停用必须留痕");
+    assert.doesNotMatch(joined, /停用未完成/);
+  });
+
+  test("日志回调自己抛错，也不能把 teardown 拖垮", async () => {
+    const { ctx } = makeLoggedCtx({ port: 19761 });
+    ctx.log = () => {
+      throw new Error("log boom");
+    };
+    await PLUGIN.register(ctx);
+
+    // 不抛就算通过：unregister 内部自己吞掉了日志异常
+    await PLUGIN.unregister();
+    assert.equal(PLUGIN.__test.getSession(), null, "会话已经收干净");
+  });
+
+  test("旧 session 的超时残留不影响新 session", async () => {
+    const { ctx: ctx1 } = makeLoggedCtx({ port: 19771 });
+    await PLUGIN.register(ctx1);
+    const oldSession = PLUGIN.__test.getSession();
+    const oldTool = installTool(ctx1);
+
+    PLUGIN.__test.setInstallWaitMs(100);
+    const stubborn = makeFakeChild({ ignoreKill: true });
+    PLUGIN.__test.setExecFile(execWith(stubborn, [null, "准备写入: X", ""]));
+
+    const oldRun = oldTool.execute({});
+    await waitUntil(() => PLUGIN.__test.getInstallState(oldSession).children === 1, "旧会话句柄已登记");
+
+    const oldOut = await PLUGIN.unregister(oldSession); // 换会话前先收旧的
+    assert.equal(oldOut.installs.ok, false, "旧会话确实没杀干净");
+    assert.equal(PLUGIN.__test.getInstallState(oldSession).installs, 1, "旧任务仍在旧会话名下");
+
+    // 新会话起来，但旧任务的写锁还攥着：这次安装必须被挡住，不能并发写
+    const { ctx: ctx2 } = makeLoggedCtx({ port: 19781 });
+    await PLUGIN.register(ctx2);
+    const newSession = PLUGIN.__test.getSession();
+    const newTool = installTool(ctx2);
+
+    const fresh = makeFakeChild();
+    let freshSpawned = 0;
+    PLUGIN.__test.setExecFile((file, argv, options, cb) => {
+      freshSpawned += 1;
+      // 正常路径：callback 异步回来，然后退出
+      setImmediate(() => {
+        cb(null, "备份: b\n准备写入: X\n写入完成: X\n阶段结束: wrote", "");
+        fresh.finish(0);
+      });
+      return fresh;
+    });
+
+    const blockedOut = await newTool.execute({});
+    assert.match(blockedOut, /现在还不能安装/, "锁被占着时必须明确拒绝");
+    assert.match(blockedOut, /它的子进程还没有退出/, "要说明是谁占着");
+    assert.match(blockedOut, /场景配置没有被动过/, "被挡住时确实没写盘");
+    assert.equal(freshSpawned, 0, "被挡住时不该 spawn 任何子进程");
+    assert.deepEqual(PLUGIN.__test.getInstallState(newSession), { installs: 0, children: 0 });
+    assert.equal(PLUGIN.__test.getInstallLock().sessionId, oldSession.id, "锁仍归旧会话的任务");
+
+    // 旧会话那份残留还在，没被新会话的清理顺手带走
+    assert.deepEqual(PLUGIN.__test.getInstallState(oldSession), { installs: 1, children: 1 });
+    assert.equal(stubborn.killed, true, "旧子进程收到过 kill（只是没响应）");
+
+    // 让旧残留真正退出：锁才该放开
+    stubborn.finish(0);
+    await waitUntil(() => PLUGIN.__test.getInstallState(oldSession).installs === 0, "旧残留自行收尾");
+    assert.deepEqual(PLUGIN.__test.getInstallState(oldSession), { installs: 0, children: 0 });
+    assert.equal(PLUGIN.__test.getInstallLock(), null, "子进程真退出后锁必须释放");
+
+    // 锁放开之后，新会话可以正常装了
+    const newOut = await newTool.execute({});
+    assert.match(newOut, /已把它写进直播姬的场景配置/);
+    assert.equal(freshSpawned, 1, "这次才真的 spawn");
+    assert.deepEqual(PLUGIN.__test.getInstallState(newSession), { installs: 0, children: 0 });
+
+    oldRun.catch(() => {});
+  });
+
+  test("同步 callback + 返回已退出的 child：不泄漏句柄", async () => {
+    const { ctx } = makeLoggedCtx({ port: 19791 });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+    const tool = installTool(ctx);
+
+    // 极端替身：callback 同步触发，返回的 child 进来时就已经退出了
+    PLUGIN.__test.setExecFile((file, argv, options, cb) => {
+      const child = makeFakeChild({ exitCode: 0 });
+      cb(null, "准备写入: X\n写入完成: X", "");
+      return child;
+    });
+
+    const out = await tool.execute({});
+
+    assert.match(out, /已把它写进直播姬的场景配置/);
+    assert.deepEqual(PLUGIN.__test.getInstallState(session), { installs: 0, children: 0 }, "集合必须归零");
+    assert.deepEqual(PLUGIN.__test.getInstallTasks(session), []);
+  });
+
+  test("同步 callback 且不返回 child：任务照样收干净", async () => {
+    const { ctx } = makeLoggedCtx({ port: 19801 });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+    const tool = installTool(ctx);
+
+    PLUGIN.__test.setExecFile((file, argv, options, cb) => {
+      cb(null, "准备写入: X\n写入完成: X", "");
+      return undefined; // 没有句柄
+    });
+
+    const out = await tool.execute({});
+
+    assert.match(out, /已把它写进直播姬的场景配置/);
+    assert.deepEqual(PLUGIN.__test.getInstallState(session), { installs: 0, children: 0 });
+  });
+
+  test("child 在监听器注册前后退出都能收尾（不重复 resolve）", async () => {
+    const { ctx } = makeLoggedCtx({ port: 19811 });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+    const tool = installTool(ctx);
+
+    // 监听器注册之后才退出：这是最常见的一条
+    const child = makeFakeChild();
+    PLUGIN.__test.setExecFile((file, argv, options, cb) => {
+      setImmediate(() => {
+        cb(null, "备份: b\n准备写入: X\n写入完成: X", "");
+        child.finish(0);
+        child.finish(0); // 重复退出也不能让任务二次收尾
+      });
+      return child;
+    });
+
+    const out = await tool.execute({});
+
+    assert.match(out, /已把它写进直播姬的场景配置/);
+    assert.deepEqual(PLUGIN.__test.getInstallState(session), { installs: 0, children: 0 });
+    assert.equal(child.killCalls, 0, "正常结束不该动 kill");
+  });
+
+  test("execFile 同步抛错：报失败，集合不残留（真实进程派生的入口兜底）", async () => {
+    const { ctx } = makeLoggedCtx({ port: 19821 });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+    const tool = installTool(ctx);
+
+    PLUGIN.__test.setExecFile(() => {
+      throw new Error("spawn 参数不合法");
+    });
+
+    const out = await tool.execute({});
+
+    assert.match(out, /装进直播姬失败/);
+    assert.match(out, /spawn 参数不合法/);
+    assert.deepEqual(PLUGIN.__test.getInstallState(session), { installs: 0, children: 0 });
+  });
+});
+
+/**
+ * A4.2.6 · 跨会话写入锁。
+ *
+ * 安装脚本用固定的 .tmp-cyrene、先读后写再 rename。两个子进程同时跑会互相
+ * 覆盖，所以写权必须跨会话互斥。这里用受控 fake 覆盖锁的完整生命周期。
+ */
+describe("批 A4.2.6 · 跨会话写入锁", () => {
+  const { EventEmitter } = require("node:events");
+  const madeChildren = [];
+
+  function makeFakeChild(options = {}) {
+    const child = new EventEmitter();
+    child.exitCode = null;
+    child.signalCode = null;
+    child.killed = false;
+    child.killCalls = 0;
+    child.ignoreKill = options.ignoreKill === true;
+    child.kill = () => {
+      child.killCalls += 1;
+      child.killed = true;
+      if (child.ignoreKill) return true;
+      child.exitCode = 0;
+      child.emit("exit", 0, null);
+      child.emit("close", 0, null);
+      return true;
+    };
+    child.finish = (code = 0) => {
+      if (child.exitCode !== null) return;
+      child.exitCode = code;
+      child.emit("exit", code, null);
+      child.emit("close", code, null);
+    };
+    madeChildren.push(child);
+    return child;
+  }
+
+  function makeLoggedCtx(options = {}) {
+    const { ctx } = makePluginCtx(options);
+    const logs = [];
+    ctx.log = (...a) => logs.push(a.join(" "));
+    return { ctx, logs };
+  }
+
+  function installTool(ctx) {
+    const tool = ctx.tools.find((t) => t.id === "bili-live-pet_install");
+    assert.ok(tool, "应当注册了 installer 工具");
+    return tool;
+  }
+
+  afterEach(async () => {
+    for (const child of madeChildren.splice(0)) {
+      try {
+        child.finish(0);
+      } catch {
+        /* 已经退出了 */
+      }
+    }
+    PLUGIN.__test.setExecFile(null);
+    PLUGIN.__test.setInstallWaitMs(5000);
+    PLUGIN.__test.setInstallToolWaitMs(45000);
+    await cleanupPlugin();
+  });
+
+  test("同一次安装没结束时，第二次安装被挡住且不 spawn", async () => {
+    const { ctx } = makeLoggedCtx({ port: 19901 });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+    const tool = installTool(ctx);
+
+    const first = makeFakeChild(); // 一直不退
+    let spawnCount = 0;
+    PLUGIN.__test.setExecFile((file, argv, options, cb) => {
+      spawnCount += 1;
+      first.__cb = cb;
+      return first;
+    });
+
+    const firstRun = tool.execute({});
+    await waitUntil(() => PLUGIN.__test.getInstallState(session).children === 1, "第一个子进程已起");
+
+    const secondOut = await tool.execute({});
+    assert.match(secondOut, /现在还不能安装/, "第二次必须被明确挡住");
+    assert.match(secondOut, /场景配置没有被动过/);
+    assert.equal(spawnCount, 1, "第二次不该 spawn");
+    assert.equal(PLUGIN.__test.getInstallState(session).children, 1, "只有第一个句柄");
+
+    // 第一个正常结束，锁释放
+    first.finish(0);
+    await waitUntil(() => PLUGIN.__test.getInstallLock() === null, "锁已释放");
+    await firstRun;
+
+    // 现在再装就能过了
+    const third = makeFakeChild();
+    PLUGIN.__test.setExecFile((file, argv, options, cb) => {
+      spawnCount += 1;
+      setImmediate(() => {
+        cb(null, "备份: b\n准备写入: X\n写入完成: X\n阶段结束: wrote", "");
+        third.finish(0);
+      });
+      return third;
+    });
+    const thirdOut = await tool.execute({});
+    assert.match(thirdOut, /已把它写进直播姬的场景配置/);
+    assert.equal(spawnCount, 2, "锁放开后才会再 spawn");
+  });
+
+  test("unregister 超时不得释放仍被旧进程占用的锁", async () => {
+    const { ctx, logs } = makeLoggedCtx({ port: 19911 });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+    const tool = installTool(ctx);
+
+    PLUGIN.__test.setInstallWaitMs(100);
+    const stubborn = makeFakeChild({ ignoreKill: true });
+    PLUGIN.__test.setExecFile((file, argv, options, cb) => {
+      stubborn.__cb = cb;
+      return stubborn;
+    });
+
+    const running = tool.execute({});
+    await waitUntil(() => PLUGIN.__test.getInstallState(session).children === 1, "句柄已登记");
+
+    const out = await PLUGIN.unregister(session);
+    assert.equal(out.installs.ok, false, "确实没杀干净");
+
+    const lock = PLUGIN.__test.getInstallLock();
+    assert.ok(lock, "超时之后锁必须还在");
+    assert.equal(lock.sessionId, session.id, "锁仍记在原会话名下");
+    assert.match(logs.join("\n"), /停用未完成/);
+
+    // 子进程真退出后，锁才放开
+    stubborn.finish(0);
+    await waitUntil(() => PLUGIN.__test.getInstallLock() === null, "真正退出后锁释放");
+    assert.deepEqual(PLUGIN.__test.getInstallState(session), { installs: 0, children: 0 });
+
+    running.catch(() => {});
+  });
+
+  test("旧会话清理不释放新会话持有的锁", async () => {
+    const { ctx: ctx1 } = makeLoggedCtx({ port: 19921 });
+    await PLUGIN.register(ctx1);
+    const oldSession = PLUGIN.__test.getSession();
+    const oldTool = installTool(ctx1);
+
+    PLUGIN.__test.setInstallWaitMs(80);
+    const stubborn = makeFakeChild({ ignoreKill: true });
+    PLUGIN.__test.setExecFile((file, argv, options, cb) => {
+      stubborn.__cb = cb;
+      return stubborn;
+    });
+    const oldRun = oldTool.execute({});
+    await waitUntil(() => PLUGIN.__test.getInstallState(oldSession).children === 1, "旧句柄已登记");
+    await PLUGIN.unregister(oldSession); // 超时，锁留着
+
+    // 让旧任务退出、锁释放
+    stubborn.finish(0);
+    await waitUntil(() => PLUGIN.__test.getInstallLock() === null, "旧锁释放");
+
+    // 新会话拿到锁并一直占着
+    const { ctx: ctx2 } = makeLoggedCtx({ port: 19931 });
+    await PLUGIN.register(ctx2);
+    const newSession = PLUGIN.__test.getSession();
+    const newTool = installTool(ctx2);
+
+    const holder = makeFakeChild();
+    PLUGIN.__test.setExecFile((file, argv, options, cb) => {
+      holder.__cb = cb;
+      return holder;
+    });
+    const newRun = newTool.execute({});
+    await waitUntil(() => PLUGIN.__test.getInstallState(newSession).children === 1, "新句柄已登记");
+
+    // 旧会话再迟到一次：不能把新会话的锁解掉
+    await PLUGIN.unregister(oldSession);
+
+    const lock = PLUGIN.__test.getInstallLock();
+    assert.ok(lock, "新会话的锁必须还在");
+    assert.equal(lock.sessionId, newSession.id, "锁属于新会话");
+    assert.equal(PLUGIN.__test.getInstallState(newSession).children, 1, "新子进程没被误杀");
+
+    holder.finish(0);
+    await newRun;
+    oldRun.catch(() => {});
+  });
+});
+
+/**
+ * A4.2.6 · 写入状态是否可信。
+ *
+ * 关键区别：「子进程执行了 console.log」和「父进程收到了那几行」是两件事。
+ * 这里的 fake 只模拟父进程实际收到的 stdout —— 传空串就等于「一个字节都没收到」，
+ * 正好对应「子进程打印了但管道里的数据丢了」那种情形。
+ */
+describe("批 A4.2.6 · 写入状态可信度", () => {
+  const { EventEmitter } = require("node:events");
+  const madeChildren = [];
+
+  function makeFakeChild() {
+    const child = new EventEmitter();
+    child.exitCode = null;
+    child.signalCode = null;
+    child.killed = false;
+    child.killCalls = 0;
+    child.kill = () => {
+      child.killCalls += 1;
+      child.killed = true;
+      child.exitCode = 0;
+      child.emit("exit", 0, null);
+      child.emit("close", 0, null);
+      return true;
+    };
+    child.finish = (code = 0) => {
+      if (child.exitCode !== null) return;
+      child.exitCode = code;
+      child.emit("exit", code, null);
+      child.emit("close", code, null);
+    };
+    madeChildren.push(child);
+    return child;
+  }
+
+  function makeLoggedCtx(options = {}) {
+    const { ctx } = makePluginCtx(options);
+    const logs = [];
+    ctx.log = (...a) => logs.push(a.join(" "));
+    return { ctx, logs };
+  }
+
+  function installTool(ctx) {
+    const tool = ctx.tools.find((t) => t.id === "bili-live-pet_install");
+    assert.ok(tool, "应当注册了 installer 工具");
+    return tool;
+  }
+
+  afterEach(async () => {
+    for (const child of madeChildren.splice(0)) {
+      try {
+        child.finish(0);
+      } catch {
+        /* 已经退出了 */
+      }
+    }
+    PLUGIN.__test.setExecFile(null);
+    PLUGIN.__test.setInstallWaitMs(5000);
+    await cleanupPlugin();
+  });
+
+  test("判定表：只有拿到终止标记才敢说 not-yet", () => {
+    const c = PLUGIN.__test.classifyWriteState;
+
+    assert.equal(c("写入完成: X"), "done");
+    assert.equal(c("阶段结束: wrote"), "done", "rename 之后退出，即使完成行丢了也是 done");
+    assert.equal(c("准备写入: X"), "maybe", "进了写盘阶段、没终止标记：不知道");
+    assert.equal(c("阶段结束: backup"), "not-yet", "停在写盘之前，可以证明没写");
+    assert.equal(c("阶段结束: read"), "not-yet");
+    assert.equal(c("阶段结束: attached"), "not-yet");
+    assert.equal(c(""), "unknown", "什么都没收到，不能推断任何事");
+    assert.equal(c("场景集合: X"), "unknown", "有输出但没有阶段证据，仍是不知道");
+    assert.equal(c("准备写入: X\n阶段结束: writing"), "maybe");
+  });
+
+  test("子进程执行了「准备写入」但父进程一个字节都没收到：只能说不知道", async () => {
+    const { ctx } = makeLoggedCtx({ port: 19941 });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+    const tool = installTool(ctx);
+
+    PLUGIN.__test.setInstallWaitMs(100);
+    const child = makeFakeChild();
+    // 子进程实际已经进了写盘阶段，但管道里那几行没送到父进程 → out 为空
+    PLUGIN.__test.setExecFile((file, argv, options, cb) => {
+      child.__cb = cb;
+      cb(null, "", ""); // ← 父进程什么都没收到
+      return child;
+    });
+
+    const running = tool.execute({});
+    await waitUntil(() => PLUGIN.__test.getInstallState(session).children === 1, "句柄已登记");
+    await PLUGIN.unregister(session);
+    const out = await running;
+
+    assert.match(out, /安装已取消/);
+    assert.match(out, /写入状态未知/, "没有证据就必须说不知道");
+    assert.doesNotMatch(out, /场景配置没有被这次安装改动/, "不能把没收到当成没写");
+  });
+
+  test("收到「准备写入」但没等到完成标记就被终止：状态未知，不能说已写也不能说没写", async () => {
+    const { ctx } = makeLoggedCtx({ port: 19951 });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+    const tool = installTool(ctx);
+
+    PLUGIN.__test.setInstallWaitMs(100);
+    const child = makeFakeChild();
+    PLUGIN.__test.setExecFile((file, argv, options, cb) => {
+      child.__cb = cb;
+      cb(null, "备份: b\n准备写入: X", ""); // 只到准备写入，完成行没送达
+      return child;
+    });
+
+    const running = tool.execute({});
+    await waitUntil(() => PLUGIN.__test.getInstallState(session).children === 1, "句柄已登记");
+    await PLUGIN.unregister(session);
+    const out = await running;
+
+    assert.match(out, /安装已取消/);
+    assert.match(out, /写入状态未知/);
+    assert.doesNotMatch(out, /已经把场景配置写进去了/, "没看到完成标记就不能断言已写");
+    assert.doesNotMatch(out, /场景配置没有被这次安装改动/, "也不能断言没写");
+  });
+
+  test("写盘完成但完成标记没送达：只能是未知，不能当成功", async () => {
+    const { ctx } = makeLoggedCtx({ port: 19961 });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+    const tool = installTool(ctx);
+
+    const child = makeFakeChild();
+    PLUGIN.__test.setExecFile((file, argv, options, cb) => {
+      setImmediate(() => {
+        // 已经 rename 成功，但 stdout 只送到了「准备写入」那一行
+        cb(null, "备份: b\n准备写入: X", "");
+        child.finish(0);
+      });
+      return child;
+    });
+
+    const out = await tool.execute({});
+
+    assert.doesNotMatch(out, /已把它写进直播姬的场景配置/, "没有完成证据不能报成功");
+    assert.match(out, /装进直播姬失败|写入状态未知/);
+  });
+
+  test("正常写盘完成：done，报成功", async () => {
+    const { ctx } = makeLoggedCtx({ port: 19971 });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+    const tool = installTool(ctx);
+
+    const child = makeFakeChild();
+    PLUGIN.__test.setExecFile((file, argv, options, cb) => {
+      setImmediate(() => {
+        cb(null, "备份: b\n准备写入: X\n写入完成: X\n阶段结束: wrote", "");
+        child.finish(0);
+      });
+      return child;
+    });
+
+    const out = await tool.execute({});
+
+    assert.match(out, /已把它写进直播姬的场景配置/);
+    assert.doesNotMatch(out, /写入状态未知/);
+    assert.deepEqual(PLUGIN.__test.getInstallState(session), { installs: 0, children: 0 });
+  });
+
+  test("确实没进写盘阶段：有终止标记才报「没有改动」", async () => {
+    const { ctx } = makeLoggedCtx({ port: 19981 });
+    await PLUGIN.register(ctx);
+    const session = PLUGIN.__test.getSession();
+    const tool = installTool(ctx);
+
+    PLUGIN.__test.setInstallWaitMs(100);
+    const child = makeFakeChild();
+    PLUGIN.__test.setExecFile((file, argv, options, cb) => {
+      child.__cb = cb;
+      cb(null, "场景集合: X\n阶段结束: read", "");
+      return child;
+    });
+
+    const running = tool.execute({});
+    await waitUntil(() => PLUGIN.__test.getInstallState(session).children === 1, "句柄已登记");
+    await PLUGIN.unregister(session);
+    const out = await running;
+
+    assert.match(out, /安装已取消/);
+    assert.match(out, /场景配置没有被这次安装改动/, "有终止标记才敢这么说");
+    assert.doesNotMatch(out, /写入状态未知/);
+  });
+});

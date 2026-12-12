@@ -45,10 +45,26 @@ const SOURCE_NAME = args.name || "昔涟挂件";
 const CANVAS_W = 1920;
 const CANVAS_H = 1080;
 
+/* ---------------------------------------------------------- 阶段跟踪 */
+
+/*
+ * 调用方要靠输出来判断「场景配置到底改没改」，所以必须在每条退出路径上
+ * 留一个终止标记。父进程只要看到 `阶段结束: backup` 这种写盘之前的阶段，
+ * 就能确定原文件没被碰过；什么都收不到时它只能说「不知道」。
+ *
+ * 这个 handler 只在正常退出时跑。被强杀的进程不会留下标记，
+ * 而那正是「状态无法确认」的情形 —— 这正是我们想要的语义。
+ */
+let stage = "start";
+process.on("exit", () => {
+  console.log("阶段结束: " + stage);
+});
+
 /* ---------------------------------------------------------- 定位文件 */
 
 // 只列不写：把所有账号、所有集合都摊开，方便挑
 if (args.collections) {
+  stage = "collections";
   const all = listCandidates();
   console.log(describeCandidates(all));
   process.exit(0);
@@ -59,6 +75,7 @@ if (!picked.ok) {
   console.error(picked.hint);
   process.exit(picked.reason === "none" ? 1 : 3);
 }
+stage = "resolved";
 
 const abs = picked.target.path;
 console.log("场景集合: " + abs + "（账号 " + picked.target.uid + "）");
@@ -71,10 +88,12 @@ if (picked.candidates.length > 1) {
 }
 
 const data = JSON.parse(fs.readFileSync(abs, "utf8"));
+stage = "read";
 
 /* ---------------------------------------------------------- 只列出 */
 
 if (args.list) {
+  stage = "list";
   console.log("");
   console.log("current_scene = " + data.current_scene);
   console.log("场景列表:");
@@ -108,6 +127,7 @@ if (!scene) {
 }
 if (!scene.settings) scene.settings = {};
 if (!Array.isArray(scene.settings.items)) scene.settings.items = [];
+stage = "selected";
 
 console.log("目标场景: " + targetSceneName + "（现有 " + scene.settings.items.length + " 个源）");
 
@@ -170,6 +190,7 @@ if (src) {
   data.sources.push(src);
   console.log("新增浏览器源: " + SOURCE_NAME + "  uuid=" + src.uuid);
 }
+stage = "built";
 
 /* ---------------------------------------------------------- 挂到场景 */
 
@@ -213,17 +234,29 @@ if (inScene) {
   });
   console.log(`已挂到场景「${targetSceneName}」，item id=${nextId}（放在最上层）`);
 }
+stage = "attached";
 
 /* ---------------------------------------------------------- 备份 + 原子写 */
 
+/*
+ * 这三行输出是给调用方判断「写到哪一步」用的，顺序别动：
+ *   备份:      → 已经拿到原文件，还没动它
+ *   准备写入:  → 马上要 writeFile + rename，从这里起写盘结果就说不准了
+ *   写入完成:  → rename 已经成功，配置确实落盘
+ * 中间被 kill 的话，只看到「准备写入」就意味着状态未知，不能当成没写。
+ */
 const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 const backup = abs + ".bak-cyrene-" + stamp;
 fs.copyFileSync(abs, backup);
 console.log("备份: " + backup);
+stage = "backup";
 
+console.log("准备写入: " + abs);
+stage = "writing";
 const tmp = abs + ".tmp-cyrene";
 fs.writeFileSync(tmp, JSON.stringify(data), "utf8");
 fs.renameSync(tmp, abs);
+stage = "wrote";
 
 console.log("写入完成: " + abs);
 console.log(

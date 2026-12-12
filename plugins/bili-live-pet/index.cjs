@@ -175,13 +175,28 @@ let startedAt = 0;
 
 /* ---------------------------------------------------------- 小工具 */
 
-function log(...args) {
-  const text = args
-    .map((a) => (typeof a === "string" ? a : safeJson(a)))
-    .join(" ");
-  if (currentCtx && typeof currentCtx.log === "function") {
-    currentCtx.log("[bili-live-pet]", text);
+/**
+ * 往指定上下文写一条日志。
+ *
+ * 停用流程会在收尾前清掉 currentCtx，而收尾本身恰恰最需要留痕。
+ * 所以这里允许调用方把自己捕获的 ctx 传进来，不依赖模块级 currentCtx 还在。
+ * 日志回调自己抛错也绝不往外冒：收尾比日志重要。
+ */
+function emitLog(ctx, ...args) {
+  const target = ctx || currentCtx;
+  if (!target || typeof target.log !== "function") return;
+  try {
+    const text = args
+      .map((a) => (typeof a === "string" ? a : safeJson(a)))
+      .join(" ");
+    target.log("[bili-live-pet]", text);
+  } catch {
+    /* 忽略：日志失败不该影响调用方的流程 */
   }
+}
+
+function log(...args) {
+  emitLog(currentCtx, ...args);
 }
 
 function safeJson(v) {
@@ -540,6 +555,17 @@ function isSessionActive(session) {
 }
 
 /**
+ * 这次启动还作数吗？
+ *
+ * 光看会话是否有效不够：stopLive(session) 会把 epoch 推进，而会话本身仍然
+ * 有效（没 dispose、仍是 activeSession）。启动续体每次从 await 里回来都要
+ * 拿启动时捕获的 epoch 比一次，被 stopLive 取消过就原地收手。
+ */
+function isStartCanceled(session, epoch) {
+  return !isSessionActive(session) || session.epoch !== epoch;
+}
+
+/**
  * 起服务；重复调用直接返回本会话已有的那份。
  *
  * 所有权规则：live.session 必须等于传进来的 session，别的会话的服务一律不认。
@@ -549,15 +575,24 @@ async function startLive(session = activeSession) {
   // 会话已经失效（插件被停用 / abort / 已换新会话）：一次都不该起
   if (!isSessionActive(session)) return null;
 
+  /*
+   * 启动 epoch 必须在这里就地捕获 —— 这是函数里第一个可能让出执行权的位置
+   * 之前。下面每一次 await（settleClosing / retryFailedUnclosed / retireTail /
+   * stopLive / starting）都可能让 stopLive(session) 把 epoch 推进；等恢复之后
+   * 再读，读到的就是「取消后」的新值，基线被悄悄重置，epoch 校验永远相等，
+   * 取消检查形同虚设，服务照样会起来。
+   */
+  const epoch = session.epoch;
+
   // 有服务正在关：等它关完（有上限），关不干净就不许起新的
   if (unclosed.length > 0) {
     await settleClosing();
-    if (!isSessionActive(session)) return null;
+    if (isStartCanceled(session, epoch)) return null;
 
     // 关失败过的再补一次；成功了就从名单里摘掉
     if (unclosed.some((e) => e.state === "failed")) {
       await retryFailedUnclosed();
-      if (!isSessionActive(session)) return null;
+      if (isStartCanceled(session, epoch)) return null;
     }
 
     if (unclosed.length > 0) {
@@ -572,7 +607,7 @@ async function startLive(session = activeSession) {
   } catch {
     /* 队尾已经吞过异常，这里只是兜底 */
   }
-  if (!isSessionActive(session)) return null;
+  if (isStartCanceled(session, epoch)) return null;
   if (unclosed.length > 0) {
     log("启动被阻断", `${unclosed.length} 个旧服务尚未确认关闭`);
     return null;
@@ -584,7 +619,7 @@ async function startLive(session = activeSession) {
 
     // 旧会话的服务还活着。先停掉它再起自己的，别让两份监听同时存在
     await stopLive(live.session);
-    if (!isSessionActive(session)) return null;
+    if (isStartCanceled(session, epoch)) return null;
     if (unclosed.length > 0) return null;
     if (live) {
       // 停完已经被别的会话接手了：这次不抢
@@ -601,20 +636,18 @@ async function startLive(session = activeSession) {
     } catch {
       /* 旧会话的失败与这次无关 */
     }
-    if (!isSessionActive(session)) return null;
+    if (isStartCanceled(session, epoch)) return null;
     if (live) return live.session === session ? live : null;
     if (starting) return null;
   }
 
-  // stopLive(session) 会推进本会话的 epoch；启动途中发现它变了就原地收掉
-  const epoch = session.epoch;
-  // 捕获端口：listen 期间别的会话可能改掉全局 cfg
+  // 端口也在这里捕获：listen 期间别的会话可能改掉全局 cfg
   const wantedPort = cfg.port;
   let myLive = null;
 
   const task = (async () => {
     // 从拿到 starting 到真正开始之间也可能被停用，这里再确认一次
-    if (!isSessionActive(session)) return null;
+    if (isStartCanceled(session, epoch)) return null;
 
     const app = createServerImpl({
       port: wantedPort,
@@ -633,7 +666,7 @@ async function startLive(session = activeSession) {
       port = await listenWithFallback(app, wantedPort);
 
       // 本会话被停用过、或已经失效：别把监听留在后台，也别接运行时
-      if (epoch !== session.epoch || !isSessionActive(session)) {
+      if (isStartCanceled(session, epoch)) {
         await closeOrphan(app, port, session);
         log("启动已取消", `port=${port}`);
         return null;
@@ -927,6 +960,426 @@ async function waitForTeardown(task) {
   });
   if (timer) clearTimeout(timer);
   return !timedOut;
+}
+
+/* ---------------------------------------------------------- 安装子进程 */
+
+/**
+ * 取消安装后等子进程真正退出的上限。
+ *
+ * 超时不代表它停了：任务会留在 session.installs 里，句柄也还挂着，
+ * 下一次 unregister 还能再收一次。
+ */
+let installKillWaitMs = 5000;
+
+/**
+ * 工具调用自己最多等多久。
+ *
+ * 比 execFile 的 30s timeout 再宽一点：正常情况下轮不到它，它只是兜住
+ * 「子进程连 timeout 都不理」这种病态情形，保证工具调用一定回得来。
+ */
+let installToolWaitMs = 45000;
+
+/**
+ * 跨会话的安装写锁。
+ *
+ * session 级的 installs / installChildren 只解决「谁的任务归谁管」，
+ * 不解决「几份任务同时写同一个场景 JSON」。安装脚本用的是固定临时文件名
+ * （abs + ".tmp-cyrene"）、先读后写、再 rename 覆盖，两个子进程同时跑会：
+ *   - 抢同一个 .tmp-cyrene，写出交错内容；
+ *   - 各自读到旧内容，后 rename 的那个把前一个的改动整段覆盖掉；
+ *   - 备份可能抄到写了一半的文件。
+ *
+ * 所以锁放在模块级、跨会话共享：同一时刻只允许一个安装子进程持有写权。
+ * 锁只在持有它的任务 settled 时释放 —— unregister 超时不算 settled，
+ * 因此超时不会把仍被旧进程占用的锁放出去。
+ */
+let installLock = null;
+
+/** 拿写锁；已被未结束的任务占着就返回 null */
+function acquireInstallLock(task) {
+  if (installLock && !installLock.task.settled) return null;
+  installLock = {
+    task,
+    since: Date.now(),
+    sessionId: task.session ? task.session.id : null,
+  };
+  return installLock;
+}
+
+/** 只释放自己那把：别的会话的清理不能解掉新会话的锁 */
+function releaseInstallLock(task) {
+  if (installLock && installLock.task === task) installLock = null;
+}
+
+/** 锁现在被谁占着（没有就 null），给工具回话和测试用 */
+function installLockSnapshot() {
+  if (!installLock) return null;
+  return {
+    sessionId: installLock.sessionId,
+    heldMs: Date.now() - installLock.since,
+    settled: installLock.task.settled,
+  };
+}
+
+/**
+ * 安装任务的状态。
+ *
+ *   PENDING  任务已登记，execFile 还没把句柄交出来
+ *   RUNNING  句柄已登记，在等 exit / close
+ *   EXITED   子进程已经退出（exit 或 close 到了，还没定结果）
+ *   SETTLED  结果已定，任务进入终态并从 session 跟踪集合摘掉
+ */
+const INSTALL_STATES = {
+  PENDING: "pending",
+  RUNNING: "running",
+  EXITED: "exited",
+  SETTLED: "settled",
+};
+
+/**
+ * add_to_livehime.cjs 在每条退出路径上都会打一行 `阶段结束: <stage>`，
+ * 写盘前后另有「准备写入」「写入完成」两行。判定必须不对称：
+ *
+ *   看到「写入完成」或「阶段结束: wrote」  ⇒ 确实落盘了           → done
+ *   只看到「准备写入」，没有终止标记        ⇒ 已进写盘阶段，被 kill
+ *                                             可能写了一半          → maybe
+ *   看到终止标记且阶段在写盘之前            ⇒ 证明没进写盘阶段       → not-yet
+ *   什么都没有                              ⇒ 无法证明               → unknown
+ *
+ * 最后一条必须是 unknown：父进程「没收到输出」和子进程「没执行输出」是两件事。
+ * stdout 走管道，子进程被强杀时不能保证缓冲区里那几行一定送到。凭「没看到」
+ * 断言「没写入」，会把已经落盘的改动说成原样。
+ */
+const PRE_WRITE_STAGES = new Set([
+  "start",
+  "collections",
+  "resolved",
+  "read",
+  "list",
+  "selected",
+  "built",
+  "attached",
+  "backup",
+]);
+
+/** 从输出里取出终止标记里的阶段名（没有就 null） */
+function readExitStage(text) {
+  const m = /阶段结束:\s*([a-z-]+)/.exec(text);
+  return m ? m[1] : null;
+}
+
+function classifyWriteState(out) {
+  const text = String(out || "");
+  if (text.includes("写入完成")) return "done";
+
+  const stage = readExitStage(text);
+  if (stage === "wrote" || stage === "done") return "done";
+
+  if (text.includes("准备写入")) return "maybe";
+
+  // 有终止标记、且停在写盘之前：这是唯一能证明「没动原文件」的证据
+  if (stage && PRE_WRITE_STAGES.has(stage)) return "not-yet";
+
+  return "unknown";
+}
+
+/**
+ * 把写入状态翻成给人看的一句话。
+ *
+ * 只有 "not-yet" 才允许断言「没改动」。判不出来的时候宁可说不知道，
+ * 也不能让用户以为场景配置还是原样。
+ */
+function describeWriteState(state) {
+  if (state === "done") {
+    return "注意：子进程在被终止前已经把场景配置写进去了，这部分改动不会自动回滚；需要的话去直播姬里手动删掉那个浏览器源。";
+  }
+  if (state === "not-yet") {
+    return "场景配置没有被这次安装改动。";
+  }
+  return "场景配置的写入状态未知（可能已经写入，也可能还没有），建议检查直播姬的场景集合再决定要不要重装。";
+}
+
+/**
+ * 跑一次安装脚本，把子进程整个挂在会话上。
+ *
+ * 状态机（task.state）：
+ *
+ *   pending ──拿到可用句柄──▶ running ──exit/close──▶ exited ──finish──▶ settled
+ *      │                        │
+ *      ├──无句柄 + callback 已回─┴──────────────────────────────────────▶ settled
+ *      └──execFile 同步抛出─────────────────────────────────────────────▶ settled
+ *
+ * 与 state 正交的标志：
+ *   cancelRequested  收到过取消请求（不代表 kill 成功）
+ *   killSent         child.kill() 真的调用过
+ *   exited           子进程确实退出了（exit 或 close 到了）
+ *   settled          done 已 resolve，终态
+ *   waitTimedOut     调用方等结果超时了，任务仍在跑
+ *
+ * 三个层次必须分清：请求已发出、子进程已退出、任务已终结。
+ * 只有 settled 才意味着「这条安装确实结束了」。
+ */
+function runInstallTask(session, argv) {
+  const task = {
+    session,
+    state: INSTALL_STATES.PENDING,
+    child: null,
+    cancelRequested: false,
+    killSent: false,
+    exited: false,
+    settled: false,
+    waitTimedOut: false,
+    writeState: "unknown",
+    done: null,
+  };
+
+  if (!session.installs) session.installs = new Set();
+  if (!session.installChildren) session.installChildren = new Set();
+  session.installs.add(task);
+
+  /*
+   * 抢写锁必须发生在 spawn 之前：锁的意义就是不让第二个子进程起来。
+   * 抢不到时把任务直接收成终态（它从来没有子进程，也就没有改动任何文件），
+   * 并且不留在跟踪集合里 —— 什么都没起，没什么可跟踪的。
+   */
+  if (!acquireInstallLock(task)) {
+    task.blocked = installLockSnapshot();
+    task.settled = true;
+    task.state = INSTALL_STATES.SETTLED;
+    task.writeState = "not-yet";
+    session.installs.delete(task);
+    task.done = Promise.resolve({
+      ok: false,
+      code: 0,
+      out: "",
+      err: "",
+      signal: null,
+      cancelled: false,
+      exited: true,
+      writeState: "not-yet",
+      blocked: task.blocked,
+    });
+    return task;
+  }
+
+  const result = { ok: false, code: 0, out: "", err: "", signal: null };
+
+  task.done = new Promise((resolve) => {
+    const finish = () => {
+      if (task.settled) return;
+      task.settled = true;
+      task.state = INSTALL_STATES.SETTLED;
+      // 写入状态在收尾这一刻定格，后面的清理不再改它
+      task.writeState = classifyWriteState(result.out);
+      // 锁跟着任务一起放：子进程真退出了才走到这里，超时走不到
+      releaseInstallLock(task);
+      if (session.installs) session.installs.delete(task);
+      if (session.installChildren && task.child) session.installChildren.delete(task.child);
+      resolve({
+        ...result,
+        cancelled: task.cancelRequested,
+        exited: task.exited,
+        writeState: task.writeState,
+      });
+    };
+
+    let child = null;
+    /** callback 是否已经跑过（替身实现可能同步调它） */
+    let callbackRan = false;
+    /** execFile 是否已经返回（区分「同步回调」和「还没到回调」） */
+    let execReturned = false;
+
+    const onCallback = (err, stdout, stderr) => {
+      callbackRan = true;
+      result.ok = !err;
+      result.code = err && typeof err.code === "number" ? err.code : 0;
+      result.out = String(stdout || "").trim();
+      result.err = String(stderr || "").trim() || (err ? err.message : "");
+      if (err && err.signal) result.signal = err.signal;
+      // 只有「execFile 已返回且没有可用句柄」才能就地定结果。
+      // 反过来（callback 先于赋值跑完）不能在这里 finish，否则后面登记句柄会泄漏。
+      if (execReturned && !task.child) finish();
+    };
+
+    try {
+      child = execFileImpl(
+        process.execPath,
+        argv,
+        {
+          cwd: ROOT,
+          timeout: 30000,
+          windowsHide: true,
+          // 宿主是 Electron 时 process.execPath 指向桌面应用本体，
+          // 不带这个标记就会去「再启动一次昔涟」而不是跑这个脚本。
+          // 独立 Node 下这个环境变量没有副作用。
+          env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+        },
+        onCallback,
+      );
+    } catch (e) {
+      // execFile 同步抛出（参数不合法之类）：根本没有子进程，没什么可取消的
+      execReturned = true;
+      result.ok = false;
+      result.code = 0;
+      result.err = e && e.message ? e.message : String(e);
+      task.exited = true;
+      task.state = INSTALL_STATES.EXITED;
+      finish();
+      return;
+    }
+
+    execReturned = true;
+    task.child = child || null;
+
+    // callback 同步跑完、任务已经终态：这个句柄不该再登记进 installChildren，
+    // 否则它永远没人删。生产 execFile 不会同步回调，这条只给替身/未来实现兜底。
+    if (task.settled) return;
+
+    if (!child || typeof child.once !== "function") {
+      // 没有可用句柄：结论只能等 callback。它要是已经来过，现在就定。
+      if (callbackRan) finish();
+      return;
+    }
+
+    // 句柄交过来时子进程可能已经退出了：监听器等不到事件，直接收尾
+    const alreadyExited =
+      typeof child.exitCode === "number" || typeof child.signalCode === "string";
+    if (alreadyExited) {
+      task.exited = true;
+      task.state = INSTALL_STATES.EXITED;
+      task.child = null;
+      finish();
+      return;
+    }
+
+    task.state = INSTALL_STATES.RUNNING;
+    session.installChildren.add(child);
+
+    // 监听器必须随任务一起摘掉，不然反复安装会把监听器攒在句柄上
+    const onExit = () => {
+      task.exited = true;
+      if (task.state === INSTALL_STATES.RUNNING) task.state = INSTALL_STATES.EXITED;
+    };
+    const onClose = () => {
+      task.exited = true;
+      if (task.state === INSTALL_STATES.RUNNING) task.state = INSTALL_STATES.EXITED;
+      child.removeListener("exit", onExit);
+      child.removeListener("close", onClose);
+      child.removeListener("error", onError);
+      finish();
+    };
+    const onError = () => {
+      /* spawn 失败：结论交给 'close' / callback，别在这里抢跑 */
+    };
+
+    child.once("exit", onExit);
+    child.once("close", onClose);
+    child.once("error", onError);
+  });
+
+  return task;
+}
+
+/**
+ * 请求取消一次安装。
+ *
+ * 返回 true 表示这次真的发出了 kill；false 表示没有可杀的活句柄。
+ * 无论返回什么，真正「结束」都要等 task.settled。
+ */
+function requestInstallCancel(task) {
+  if (!task || task.settled) return false;
+  task.cancelRequested = true;
+  const child = task.child;
+  if (!child || task.exited) return false;
+  try {
+    child.kill();
+    task.killSent = true;
+    return true;
+  } catch {
+    /* 已经退出了，或者句柄已经失效 */
+    return false;
+  }
+}
+
+/**
+ * 取消某个会话名下所有安装任务，并等它们真的退出。
+ *
+ * 只碰这一个 session 的任务：别的会话的安装不受影响。
+ *
+ * 返回值把「发过请求」和「真的结束」分开：
+ *   ok       全部任务都 settled 了
+ *   total    这次处理了几个任务
+ *   pending  到超时为止仍未 settled 的个数
+ *   alive    pending 里还有活着的子进程的个数（状态未知的那批）
+ *   killed   这次实际发出 kill 的个数
+ *
+ * 超时的任务不会被移出 session.installs：它们会留到子进程真退出、
+ * finish() 自己摘掉为止。
+ */
+async function cancelSessionInstalls(session) {
+  const tasks = session && session.installs ? Array.from(session.installs) : [];
+  if (tasks.length === 0) {
+    return { ok: true, total: 0, pending: 0, alive: 0, killed: 0 };
+  }
+
+  let killed = 0;
+  for (const task of tasks) {
+    if (requestInstallCancel(task)) killed += 1;
+  }
+
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(false), installKillWaitMs);
+    if (timer.unref) timer.unref();
+  });
+  const all = Promise.all(tasks.map((t) => t.done)).then(
+    () => true,
+    () => true,
+  );
+
+  const done = await Promise.race([all, timeout]);
+  if (timer) clearTimeout(timer);
+
+  // 以 settled 为准重新数一遍：超时那一刻可能刚好有任务收完
+  const still = tasks.filter((t) => !t.settled);
+  return {
+    ok: done === true && still.length === 0,
+    total: tasks.length,
+    pending: still.length,
+    alive: still.filter((t) => !t.exited).length,
+    killed,
+  };
+}
+
+/**
+ * 等一次安装的结果，最多等 waitMs。
+ *
+ * 返回 { timedOut: false, result } 或 { timedOut: true, pending, alive }。
+ *
+ * 超时**不动** task：它继续留在 session.installs 里，子进程真退出后由
+ * finish() 自己收尾。所以「工具调用返回了」不等于「安装结束了」。
+ */
+async function waitForInstallResult(task, waitMs) {
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({ timedOut: true }), waitMs);
+    if (timer.unref) timer.unref();
+  });
+  const settled = task.done.then((result) => ({ timedOut: false, result }));
+
+  const out = await Promise.race([settled, timeout]);
+  if (timer) clearTimeout(timer);
+
+  if (out.timedOut) {
+    task.waitTimedOut = true;
+    return {
+      timedOut: true,
+      pending: task.settled ? 0 : 1,
+      alive: task.exited ? 0 : 1,
+    };
+  }
+  return out;
 }
 
 /** 改了会影响连接的配置（房间号 / 开关）之后重建弹幕桥 */
@@ -1403,32 +1856,63 @@ function buildTools(session) {
           return `装不进直播姬：找不到安装脚本 ${INSTALL_SCRIPT}`;
         }
 
+        // 安装子进程归创建它的会话：会话已经失效就一次都别起
+        if (!isSessionActive(session)) {
+          return "装不进直播姬：插件已经停用，这次安装没有开始。";
+        }
+
         const argv = [INSTALL_SCRIPT, "--url", url, "--name", name];
         if (sceneFile) argv.push("--scene-file", sceneFile);
 
-        const result = await new Promise((resolve) => {
-          execFileImpl(
-            process.execPath,
-            argv,
-            {
-              cwd: ROOT,
-              timeout: 30000,
-              windowsHide: true,
-              // 宿主是 Electron 时 process.execPath 指向桌面应用本体，
-              // 不带这个标记就会去「再启动一次昔涟」而不是跑这个脚本。
-              // 独立 Node 下这个环境变量没有副作用。
-              env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-            },
-            (err, stdout, stderr) => {
-              resolve({
-                ok: !err,
-                code: err && typeof err.code === "number" ? err.code : 0,
-                out: String(stdout || "").trim(),
-                err: String(stderr || "").trim() || (err ? err.message : ""),
-              });
-            },
+        // 句柄和结果都挂在 session 上：unregister 会取消它、并等它真的退出
+        const installTask = runInstallTask(session, argv);
+
+        // 跨会话写锁没抢到：runInstallTask 连 spawn 都没做，
+        // 这里只负责把原因说清楚，不排队、不假装成功、也不绕过
+        if (installTask.blocked) {
+          const holder = installTask.blocked;
+          const who = holder && holder.sessionId ? `（占用方是第 ${holder.sessionId} 个会话）` : "";
+          emitLog(session.ctx, "安装被写入锁挡住", `已持有 ${holder ? holder.heldMs : 0}ms`);
+          return [
+            `现在还不能安装：另一次安装正在写直播姬的场景配置，它的子进程还没有退出${who}。`,
+            "同一份场景文件不能两个进程同时写，所以这次没有开始，场景配置没有被动过。",
+            "等那边结束（或它被确认终止）之后再叫一次就行。",
+          ].join("\n");
+        }
+
+        // 自己再套一层上限：子进程连 execFile 的 timeout 都不理时，
+        // 工具调用也必须回得来，不能把宿主挂在 await 上
+        const waited = await waitForInstallResult(installTask, installToolWaitMs);
+
+        if (waited.timedOut) {
+          // 超时：任务还在跑，工具先交还控制权。
+          // 这里绝不能说「失败已清理」——子进程可能还活着，也可能正在写盘。
+          emitLog(
+            session.ctx,
+            "安装等待超时",
+            `子进程 ${waited.alive > 0 ? "仍未退出" : "已退出但结果未定"}`,
+            `上限 ${installToolWaitMs}ms`,
           );
-        });
+          return [
+            "安装还没有结束：子进程在等待上限内没有退出，这次先把结果交还给你。",
+            "它还在后台跑着，任务没有被取消，也没有被当成失败清理掉。",
+            "场景配置的写入状态现在无法确认——可能已经写入，也可能还没有。",
+            "建议等一下再看直播姬里有没有「昔涟挂件」这个浏览器源，再决定要不要重装一次。",
+          ].join("\n");
+        }
+
+        const result = waited.result;
+        const writeState = result.writeState || "unknown";
+
+        // 取消 / 会话已失效：只报「取消了什么」，绝不报安装成功
+        if (result.cancelled || !isSessionActive(session)) {
+          return [
+            "安装已取消：插件在安装过程中被停用，子进程已经终止。",
+            describeWriteState(writeState),
+          ]
+            .filter(Boolean)
+            .join("\n");
+        }
 
         if (!result.ok) {
           // 3 = 场景集合不唯一，脚本已经把候选列在 stderr 里了
@@ -1444,6 +1928,20 @@ function buildTools(session) {
             result.err || result.out || "没有输出",
             "常见原因：直播姬还没装过场景（先在里面保存一次场景）、或者直播姬正在运行把配置覆盖回去了。",
           ].join("\n");
+        }
+
+        // 退出码 0 不等于写成功：必须真的看到落盘证据才敢报成功。
+        // 只看到「准备写入」就那么说，等于把可能没写完的改动说成已完成。
+        if (writeState !== "done") {
+          emitLog(session.ctx, "安装结束但写入未经确认", `writeState=${writeState}`);
+          return [
+            "安装脚本跑完了，但没能确认场景配置是否真的写进去。",
+            describeWriteState(writeState),
+            result.out ? `脚本输出：${result.out}` : "",
+            result.err ? `错误输出：${result.err}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n");
         }
 
         return [
@@ -1499,7 +1997,16 @@ async function register(ctx) {
   const previous = activeSession;
   if (previous) previous.disposed = true;
 
-  const session = { id: ++sessionSeq, ctx: ctx || null, disposed: false, epoch: 0 };
+  const session = {
+    id: ++sessionSeq,
+    ctx: ctx || null,
+    disposed: false,
+    epoch: 0,
+    /** 这个会话发起的安装任务（runInstallTask） */
+    installs: new Set(),
+    /** 这些任务对应的子进程句柄，unregister 时按它们 kill */
+    installChildren: new Set(),
+  };
   activeSession = session;
 
   currentCtx = ctx;
@@ -1590,32 +2097,60 @@ async function register(ctx) {
  * 不会把后来新启用的插件一并停掉。
  */
 async function unregister(session) {
-  // 旧会话迟到的 dispose：作废它自己，只收它自己的服务。
+  // 旧会话迟到的 dispose：作废它自己，只收它自己的服务与安装任务。
   // 走统一队列，同样有等待上限；超时只让调用方先走，收尾继续在队列里跑。
   if (session && session !== activeSession) {
     session.disposed = true;
+    const ctx = session.ctx; // 先抓住：后面 activeSession 已经换了，不能再回头读
+    // 安装子进程会改外部文件，先取消并等它退出，再去收 HTTP 服务
+    const installs = await cancelSessionInstalls(session);
+    if (!installs.ok) {
+      emitLog(
+        ctx,
+        "旧会话安装任务未收完",
+        `共 ${installs.total} 个，还有 ${installs.pending} 个没结束（子进程仍存活 ${installs.alive} 个）`,
+        "继续跟踪，直到它们真正退出",
+      );
+    }
     const settled = await waitForTeardown(retireSession(session));
     if (!settled) {
-      log("旧会话退场超时", `还有 ${unclosed.length} 个服务未确认关闭`);
+      emitLog(ctx, "旧会话退场超时", `还有 ${unclosed.length} 个服务未确认关闭`);
     }
-    return;
+    return { installs, teardown: settled };
   }
 
   const target = activeSession;
+  // 停用过程中 currentCtx 会被清掉，日志上下文先在这里固定下来
+  const ctx = (target && target.ctx) || currentCtx;
+
   if (target) target.disposed = true;
   activeSession = null;
 
-  currentCtx = null;
+  // 安装子进程先收：它写的是外部场景配置，不能等 HTTP 那边
+  const installs = await cancelSessionInstalls(target);
 
   // 关服务可能一直不回来：等一个上限就返回，但关闭状态照样留在 unclosed 里
   const settled = await waitForTeardown(retireSession(target));
-  if (!settled) {
-    log("停用等待超时", `还有 ${unclosed.length} 个服务未确认关闭`);
-  }
 
   recent.length = 0;
   startedAt = 0;
-  log("已停用");
+  currentCtx = null;
+
+  if (!installs.ok) {
+    // 超时不是「收完了」：说清楚还差几个，别让上层以为已经干净
+    emitLog(
+      ctx,
+      "停用未完成",
+      `共 ${installs.total} 个安装任务，还有 ${installs.pending} 个没结束（子进程仍存活 ${installs.alive} 个）`,
+    );
+    emitLog(ctx, "注意", "这些子进程仍被跟踪，直到它们真正退出；期间它们可能继续改动场景配置");
+  } else if (!settled) {
+    emitLog(ctx, "停用未完成", `还有 ${unclosed.length} 个服务未确认关闭`);
+  } else {
+    emitLog(ctx, "已停用");
+  }
+
+  return { installs, teardown: settled };
 }
 
 /**
@@ -1685,6 +2220,39 @@ const __test = {
     if (Number.isFinite(Number(unreg))) unregisterWaitMs = Math.max(0, Number(unreg));
     if (Number.isFinite(Number(settle))) closeSettleWaitMs = Math.max(0, Number(settle));
   },
+  /** 只给回归测试：取消安装后等子进程退出的上限 */
+  setInstallWaitMs(ms) {
+    if (Number.isFinite(Number(ms))) installKillWaitMs = Math.max(0, Number(ms));
+  },
+  /** 只给回归测试：工具调用自己等的上限 */
+  setInstallToolWaitMs(ms) {
+    if (Number.isFinite(Number(ms))) installToolWaitMs = Math.max(0, Number(ms));
+  },
+  /** 只给回归测试：看某个会话还挂着多少安装任务 / 子进程 */
+  getInstallState(session = activeSession) {
+    return {
+      installs: session && session.installs ? session.installs.size : 0,
+      children: session && session.installChildren ? session.installChildren.size : 0,
+    };
+  },
+  /** 只给回归测试：把任务状态快照出来，断言状态机用 */
+  getInstallTasks(session = activeSession) {
+    if (!session || !session.installs) return [];
+    return Array.from(session.installs).map((t) => ({
+      state: t.state,
+      cancelRequested: t.cancelRequested,
+      killSent: t.killSent,
+      exited: t.exited,
+      settled: t.settled,
+      waitTimedOut: t.waitTimedOut,
+      writeState: t.writeState,
+      hasChild: !!t.child,
+    }));
+  },
+  /** 只给回归测试：跨会话写锁现在被谁占着 */
+  getInstallLock: () => installLockSnapshot(),
+  /** 只给回归测试：直接看写入状态判定，不跑子进程 */
+  classifyWriteState,
   /**
    * 只给回归测试：把模块状态清干净，避免上一个用例的失败记录串到下一个。
    * 不负责关服务，调用方自己保证服务已经 release。
@@ -1696,6 +2264,8 @@ const __test = {
     starting = null;
     startingSession = null;
     activeSession = null;
+    // 测试之间不能互相占着写锁：生产里锁只在任务 settled 时释放
+    installLock = null;
   },
   getSession: () => activeSession,
   getRuntime: () => ({
