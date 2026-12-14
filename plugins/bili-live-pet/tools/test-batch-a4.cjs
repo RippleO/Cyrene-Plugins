@@ -13,7 +13,7 @@
  * 只用 Node 内置模块。跑法：node --test tools/test-batch-a4.cjs
  */
 
-const { test, describe, afterEach } = require("node:test");
+const { test, describe, afterEach, beforeEach } = require("node:test");
 const assert = require("node:assert/strict");
 
 const { createInteraction } = require("../server/interact.cjs");
@@ -2877,5 +2877,175 @@ describe("批 A4.2.6 · 写入状态可信度", () => {
     assert.match(out, /安装已取消/);
     assert.match(out, /场景配置没有被这次安装改动/, "有终止标记才敢这么说");
     assert.doesNotMatch(out, /写入状态未知/);
+  });
+});
+
+/* ---------------------------------------------------------- A4.2.8 */
+
+/**
+ * 会话归属与持久化竞态（Codex P1 @ index.cjs:2137）。
+ *
+ * 竞态时序：
+ *   T0  A 是 activeSession，currentCtx = ctxA
+ *   T1  宿主停用 A → unregister(A) 走主路径：A.disposed = true，activeSession = null，
+ *       然后卡在 await（取消安装子进程 / 等退服队列）
+ *   T2  宿主重新启用 → register(B)：因为 activeSession 已被置空，previous 为 null，
+ *       B 直接成为当前会话，currentCtx = ctxB，stateOwner = B
+ *   T3  A 的 unregister 从 await 恢复
+ *   T4  修复前：无条件 recent.length = 0 / startedAt = 0 / currentCtx = null
+ *       → B 的持久化上下文被抹掉
+ *   T5  用户在 B 里改设置 → persistConfig 看到 currentCtx 为空，静默跳过
+ *       storage.set，只在内存改 cfg；重启读回旧值
+ *
+ * 这些用例全部用可控 Deferred 卡住 A 的 close，把 T2 精确插进 T1/T3 之间。
+ */
+describe("批 A4.2.8 · 停用期间换会话不得清掉新会话的持久化上下文", () => {
+  // 这几个用例要把「新会话注册」精确插进旧会话的 await 窗口里。
+  // 等待上限必须足够大，否则慢机器上旧会话会先超时返回、自己把清理做完，
+  // 窗口就消失了，用例会变成假通过。
+  // cleanupPlugin 每次会把上限重置成 50ms，所以每个用例前都要重新抬起来。
+  beforeEach(() => {
+    PLUGIN.__test.setWaitMs({ unregister: 2000 });
+  });
+
+  afterEach(async () => {
+    await cleanupPlugin();
+  });
+
+  /** 造一个「停用会卡住」的 A：有 live 服务，close 停在 gate 上 */
+  async function setupSessionWithBlockedClose(port = 18901) {
+    const { log, factory } = makeFakeServerFactory();
+    PLUGIN.__test.setServerFactory(factory);
+    const closeGate = deferred();
+    log.closeGate = closeGate;
+
+    const a = makePluginCtx({ port });
+    await PLUGIN.register(a.ctx);
+    const sessionA = PLUGIN.__test.getSession();
+    await PLUGIN.__test.startLive(sessionA);
+    assert.ok(PLUGIN.__test.getRuntime().live, "A 应当已经起了服务");
+
+    return { a, sessionA, closeGate };
+  }
+
+  test("A 停用卡住期间 register B：A 收尾后 B 仍是当前会话", async () => {
+    const { sessionA, closeGate } = await setupSessionWithBlockedClose(18901);
+
+    const pendingA = PLUGIN.unregister(sessionA); // 卡在 close
+    await tick();
+
+    const b = makePluginCtx({ port: 18902 });
+    await PLUGIN.register(b.ctx); // T2：期间换会话
+    const sessionB = PLUGIN.__test.getSession();
+    assert.notEqual(sessionB, sessionA, "应当已经是新会话");
+
+    closeGate.resolve(); // T3：放行 A
+    await pendingA;
+
+    assert.equal(PLUGIN.__test.getSession(), sessionB, "新会话仍是当前会话");
+    assert.equal(
+      PLUGIN.__test.getStateOwner(),
+      sessionB,
+      "currentCtx / recent / startedAt 仍归新会话",
+    );
+  });
+
+  test("A 收尾之后，新会话改配置仍能写进 storage", async () => {
+    const { sessionA, closeGate } = await setupSessionWithBlockedClose(18903);
+
+    const pendingA = PLUGIN.unregister(sessionA);
+    await tick();
+
+    const b = makePluginCtx({ port: 18904 });
+    await PLUGIN.register(b.ctx);
+    const writes = [];
+    b.ctx.storage.set = (key, value) => {
+      writes.push({ key, value });
+    };
+
+    closeGate.resolve();
+    await pendingA;
+
+    const out = await PLUGIN.__test.applySettingsFromPanel({ bubbleMs: 4321 });
+
+    assert.equal(writes.length, 1, "storage.set 必须被真正调用，不能被静默跳过");
+    assert.equal(writes[0].key, "config");
+    assert.equal(writes[0].value.bubbleMs, 4321, "写进存储的是新会话这次改的值");
+    assert.match(out.message, /已保存/);
+  });
+
+  test("新旧会话复用同一个 ctx 对象：仍按会话身份判断归属", async () => {
+    const { log, factory } = makeFakeServerFactory();
+    PLUGIN.__test.setServerFactory(factory);
+    const closeGate = deferred();
+    log.closeGate = closeGate;
+
+    // 同一个 ctx 对象用两次：按 ctx 引用判身份会直接失效
+    const shared = makePluginCtx({ port: 18905 });
+    await PLUGIN.register(shared.ctx);
+    const sessionA = PLUGIN.__test.getSession();
+    await PLUGIN.__test.startLive(sessionA);
+
+    const pendingA = PLUGIN.unregister(sessionA);
+    await tick();
+
+    await PLUGIN.register(shared.ctx);
+    const sessionB = PLUGIN.__test.getSession();
+    assert.notEqual(sessionB, sessionA, "同一个 ctx 也是两个会话");
+    assert.equal(sessionB.ctx, sessionA.ctx, "ctx 对象确实是同一个");
+
+    closeGate.resolve();
+    await pendingA;
+
+    assert.equal(PLUGIN.__test.getSession(), sessionB);
+    assert.equal(PLUGIN.__test.getStateOwner(), sessionB, "不能因为 ctx 相同就当成旧会话");
+  });
+
+  test("旧会话的收尾迟到两代：不影响后来的会话", async () => {
+    const { sessionA, closeGate } = await setupSessionWithBlockedClose(18906);
+
+    const pendingA = PLUGIN.unregister(sessionA);
+    await tick();
+
+    // B 注册后立刻停用，但**不 await**：让它和 A 的收尾一起挂在队列上，
+    // 这样两份迟到的清理都会落在 C 注册之后。
+    const b = makePluginCtx({ port: 18907 });
+    await PLUGIN.register(b.ctx);
+    const sessionB = PLUGIN.__test.getSession();
+    const pendingB = PLUGIN.unregister(sessionB);
+
+    // C 成为当前会话
+    const c = makePluginCtx({ port: 18908 });
+    await PLUGIN.register(c.ctx);
+    const sessionC = PLUGIN.__test.getSession();
+
+    closeGate.resolve();
+    await Promise.all([pendingA, pendingB]);
+
+    assert.equal(PLUGIN.__test.getSession(), sessionC, "两代之后的会话仍然有效");
+    assert.equal(PLUGIN.__test.getStateOwner(), sessionC, "旧会话不能覆盖两代之后的状态");
+  });
+
+  test("连续启停与并发清理：最终归属稳定，最后才真正清空", async () => {
+    PLUGIN.__test.setServerFactory(makeFakeServerFactory().factory);
+
+    const sessions = [];
+    for (let i = 0; i < 3; i += 1) {
+      const p = makePluginCtx({ port: 18910 + i });
+      await PLUGIN.register(p.ctx);
+      sessions.push(PLUGIN.__test.getSession());
+    }
+    const last = sessions[sessions.length - 1];
+
+    // 三个旧会话的收尾并发跑：它们都属于 early-return 分支
+    await Promise.all(sessions.slice(0, -1).map((s) => PLUGIN.unregister(s)));
+
+    assert.equal(PLUGIN.__test.getSession(), last, "最后一次注册的会话仍然有效");
+    assert.equal(PLUGIN.__test.getStateOwner(), last);
+
+    // 只有停用当前会话才会真正清空共享状态
+    await PLUGIN.unregister(last);
+    assert.equal(PLUGIN.__test.getSession(), null);
+    assert.equal(PLUGIN.__test.getStateOwner(), null, "停干净后归属也要清空");
   });
 });

@@ -118,6 +118,18 @@ const DEFAULT_CONFIG = {
 /* ---------------------------------------------------------- 状态 */
 
 let currentCtx = null;
+/**
+ * currentCtx / recent / startedAt 这三份模块级状态属于哪个会话。
+ *
+ * register 建新会话时一起换上；unregister 只在「仍是自己名下」时才清。
+ * 停用流程里有两处 await（取消安装子进程、等退服队列），这期间宿主完全
+ * 可能已经 register 了新会话。旧会话恢复后若无条件清空，新会话的
+ * currentCtx 就没了，设置页从此写不进 storage。
+ *
+ * 用同一份归属标记统一判断，不靠 ctx 对象引用 —— 新旧会话可能复用同一个
+ * ctx 对象，按引用判身份会直接失效。
+ */
+let stateOwner = null;
 let cfg = { ...DEFAULT_CONFIG };
 
 /** 正在跑的服务：{ app, base } */
@@ -213,7 +225,15 @@ function clampNumber(value, min, max, fallback) {
   return Math.min(max, Math.max(min, n));
 }
 
-function pushRecent(item) {
+/**
+ * 记一条直播间动态。
+ *
+ * session 是产生这条事件的会话。旧会话迟到的弹幕 / 礼物不能写进新会话的
+ * 列表：停用流程还在 await 的时候，新会话可能已经起来了，activeSession
+ * 早就不是它了。
+ */
+function pushRecent(item, session = null) {
+  if (session && session !== activeSession) return;
   recent.push({ at: Date.now(), ...item });
   if (recent.length > RECENT_MAX) recent.splice(0, recent.length - RECENT_MAX);
 }
@@ -489,7 +509,7 @@ function wireInteraction(app) {
 }
 
 /** 把弹幕桥接上。每个事件先记进 recent，再交给互动引擎。 */
-function wireDanmaku(app) {
+function wireDanmaku(app, session = activeSession) {
   const roomId = Number(cfg.danmaku.roomId) || 0;
   if (!cfg.danmaku.enabled || !roomId) {
     app.state.danmaku = { state: "idle", detail: roomId ? "弹幕开关没打开" : "没填直播间号" };
@@ -501,36 +521,36 @@ function wireDanmaku(app) {
     log: (...a) => log("[弹幕]", ...a),
     onStatus: (s) => {
       app.state.danmaku = s;
-      if (s.state === "online") pushRecent({ kind: "status", text: `弹幕已接入（房间 ${s.realRoomId || roomId}）` });
-      if (s.state === "failed") pushRecent({ kind: "status", text: `弹幕连接失败：${s.detail || ""}` });
+      if (s.state === "online") pushRecent({ kind: "status", text: `弹幕已接入（房间 ${s.realRoomId || roomId}）` }, session);
+      if (s.state === "failed") pushRecent({ kind: "status", text: `弹幕连接失败：${s.detail || ""}` }, session);
     },
     onDanmaku: (e) => {
-      pushRecent({ kind: "danmaku", user: e.user, text: e.text });
+      pushRecent({ kind: "danmaku", user: e.user, text: e.text }, session);
       const r = inter ? inter.handleDanmaku(e) : null;
       if (r && r.ok && typeof app.letAiReply === "function") void app.letAiReply("danmaku", e);
     },
     onGift: (e) => {
-      pushRecent({ kind: "gift", user: e.user, text: `${e.giftName}${e.num > 1 ? " ×" + e.num : ""}` });
+      pushRecent({ kind: "gift", user: e.user, text: `${e.giftName}${e.num > 1 ? " ×" + e.num : ""}` }, session);
       const r = inter ? inter.handleGift(e) : null;
       if (r && r.ok && typeof app.letAiReply === "function") void app.letAiReply("gift", e);
     },
     onSuperChat: (e) => {
-      pushRecent({ kind: "superchat", user: e.user, text: e.text || `¥${e.price}` });
+      pushRecent({ kind: "superchat", user: e.user, text: e.text || `¥${e.price}` }, session);
       const r = inter ? inter.handleSuperChat(e) : null;
       if (r && r.ok && typeof app.letAiReply === "function") void app.letAiReply("superChat", e);
     },
     onEnter: (e) => {
-      pushRecent({ kind: "enter", user: e.user });
+      pushRecent({ kind: "enter", user: e.user }, session);
       const r = inter ? inter.handleEnter(e) : null;
       if (r && r.ok && typeof app.letAiReply === "function") void app.letAiReply("enter", e);
     },
     onFollow: (e) => {
-      pushRecent({ kind: "follow", user: e.user });
+      pushRecent({ kind: "follow", user: e.user }, session);
       const r = inter ? inter.handleEnter(e) : null;
       if (r && r.ok && typeof app.letAiReply === "function") void app.letAiReply("enter", e);
     },
     onGuard: (e) => {
-      pushRecent({ kind: "guard", user: e.user, text: `guard_level=${e.guardLevel}` });
+      pushRecent({ kind: "guard", user: e.user, text: `guard_level=${e.guardLevel}` }, session);
       const r = inter ? inter.handleGuard(e) : null;
       if (r && r.ok && typeof app.letAiReply === "function") void app.letAiReply("guard", e);
     },
@@ -675,7 +695,7 @@ async function startLive(session = activeSession) {
       const base = `http://127.0.0.1:${port}`;
 
       inter = wireInteraction(app);
-      bridge = wireDanmaku(app);
+      bridge = wireDanmaku(app, session);
 
       myLive = { app, port, base, session };
       live = myLive;
@@ -1393,7 +1413,7 @@ function restartDanmaku() {
     }
     bridge = null;
   }
-  bridge = wireDanmaku(live.app);
+  bridge = wireDanmaku(live.app, live.session);
 }
 
 /* ---------------------------------------------------------- 画面指令 */
@@ -2010,6 +2030,8 @@ async function register(ctx) {
   activeSession = session;
 
   currentCtx = ctx;
+  // 三份模块级状态从此归这个会话所有；旧会话迟到的收尾会据此让开
+  stateOwner = session;
   cfg = readConfig(ctx);
   log("启用", `v${PLUGIN_VERSION}`, `port=${cfg.port}`, `danmaku=${cfg.danmaku.enabled ? "on" : "off"}`);
 
@@ -2132,9 +2154,21 @@ async function unregister(session) {
   // 关服务可能一直不回来：等一个上限就返回，但关闭状态照样留在 unclosed 里
   const settled = await waitForTeardown(retireSession(target));
 
-  recent.length = 0;
-  startedAt = 0;
-  currentCtx = null;
+  /*
+   * 走到这里已经跨过两次 await（取消安装子进程、等退服队列），这期间宿主
+   * 完全可能已经 register 了新会话。只有这三份状态仍归本次停用的会话，才允许清。
+   *
+   * 旧会话若无条件执行 currentCtx = null，新会话的持久化上下文就没了：
+   * persistConfig 看到 currentCtx 为空会静默跳过 storage.set，设置页照样提示
+   * 「已保存」，插件重启又读回旧值。recent / startedAt 同理，清了就是拿旧
+   * 会话的收尾去覆盖新会话刚建立的状态。
+   */
+  if (stateOwner === target) {
+    recent.length = 0;
+    startedAt = 0;
+    currentCtx = null;
+    stateOwner = null;
+  }
 
   if (!installs.ok) {
     // 超时不是「收完了」：说清楚还差几个，别让上层以为已经干净
@@ -2264,10 +2298,19 @@ const __test = {
     starting = null;
     startingSession = null;
     activeSession = null;
+    // 模块级共享状态也要清干净，否则上一个用例的 currentCtx 会串进来
+    stateOwner = null;
+    currentCtx = null;
+    recent.length = 0;
+    startedAt = 0;
     // 测试之间不能互相占着写锁：生产里锁只在任务 settled 时释放
     installLock = null;
   },
   getSession: () => activeSession,
+  /** 只给回归测试：currentCtx / recent / startedAt 现在归哪个会话 */
+  getStateOwner: () => stateOwner,
+  /** 只给回归测试：recent 里还剩几条 */
+  getRecentCount: () => recent.length,
   getRuntime: () => ({
     live,
     bridge,
