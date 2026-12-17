@@ -469,16 +469,17 @@ async function listenWithFallback(app, wantedPort) {
 
 /** 把互动引擎接到服务上。emit 直推给页面，不绕 HTTP。 */
 function wireInteraction(app) {
-  aiEngine = createAiEngine({ config: cfg.ai, log: (...a) => log("[AI]", ...a) });
-  app.ai = aiEngine;
+  const ownAi = createAiEngine({ config: cfg.ai, log: (...a) => log("[AI]", ...a) });
+  aiEngine = ownAi;
+  app.ai = ownAi;
 
   // 被 AI 接管的气泡先按住，生成失败再放出来兜底
-  const gate = aiEngine.wrapEmit((payload) => app.hub.broadcast(payload));
+  const gate = ownAi.wrapEmit((payload) => app.hub.broadcast(payload));
   app.aiGate = gate;
 
   // 预热参考音频，别让第一条弹幕等 IO
   try {
-    aiEngine.warmup();
+    ownAi.warmup();
   } catch {
     /* 预热失败不影响后面 */
   }
@@ -491,24 +492,36 @@ function wireInteraction(app) {
   });
   app.interaction = engine;
 
-  /** 交给 AI 接一句；没接管时返回 null，模板气泡已经发出去了 */
+  /**
+   * 交给 AI 接一句；没接管时返回 null，模板气泡已经发出去了。
+   *
+   * 绑定到这份 app 自己的引擎（ownAi），不读模块级 aiEngine：旧会话的回调
+   * 若在新会话起来之后才跑到这里，模块级 aiEngine 早就换成新会话的了。
+   */
   app.letAiReply = (kind, event) => {
-    if (!aiEngine || !aiEngine.enabled || !aiEngine.willHandle(kind)) return null;
-    return aiEngine.handle(kind, event, gate.emit, gate.takePending() || undefined, gate.rawEmit);
+    if (!ownAi || !ownAi.enabled || !ownAi.willHandle(kind)) return null;
+    return ownAi.handle(kind, event, gate.emit, gate.takePending() || undefined, gate.rawEmit);
   };
 
-  if (aiEngine.enabled) {
+  if (ownAi.enabled) {
     log(
       "AI 互动已开",
-      `模型 ${aiEngine.config.llm.model}`,
-      `语音 ${aiEngine.ttsEnabled ? aiEngine.config.tts.model : "关"}`,
+      `模型 ${ownAi.config.llm.model}`,
+      `语音 ${ownAi.ttsEnabled ? ownAi.config.tts.model : "关"}`,
     );
   }
 
   return engine;
 }
 
-/** 把弹幕桥接上。每个事件先记进 recent，再交给互动引擎。 */
+/**
+ * 把弹幕桥接上。每个事件先记进 recent，再交给互动引擎。
+ *
+ * 这条桥只认自己接线时的那个会话与那份互动引擎：
+ * - 每个回调一进来就先验会话身份，旧会话迟到的回调在产生任何副作用之前丢掉；
+ * - 互动引擎取接线时的 app.interaction，不读模块级 inter（那时可能已经换成新会话的）；
+ * - AI 走 app.letAiReply，它绑定在这份 app 自己的 aiEngine 上（见 wireInteraction）。
+ */
 function wireDanmaku(app, session = activeSession) {
   const roomId = Number(cfg.danmaku.roomId) || 0;
   if (!cfg.danmaku.enabled || !roomId) {
@@ -516,46 +529,59 @@ function wireDanmaku(app, session = activeSession) {
     return null;
   }
 
+  /** 本桥的互动引擎：wireInteraction 已经把引擎挂在 app 上了 */
+  const myInter = app.interaction;
+  /** 会话还作数吗？旧会话回调不得碰任何业务状态 */
+  const alive = () => isSessionActive(session);
+
   return startDanmakuBridgeImpl({
     roomId,
     log: (...a) => log("[弹幕]", ...a),
     onStatus: (s) => {
+      if (!alive()) return;
       app.state.danmaku = s;
       if (s.state === "online") pushRecent({ kind: "status", text: `弹幕已接入（房间 ${s.realRoomId || roomId}）` }, session);
       if (s.state === "failed") pushRecent({ kind: "status", text: `弹幕连接失败：${s.detail || ""}` }, session);
     },
     onDanmaku: (e) => {
+      if (!alive()) return;
       pushRecent({ kind: "danmaku", user: e.user, text: e.text }, session);
-      const r = inter ? inter.handleDanmaku(e) : null;
+      const r = myInter ? myInter.handleDanmaku(e) : null;
       if (r && r.ok && typeof app.letAiReply === "function") void app.letAiReply("danmaku", e);
     },
     onGift: (e) => {
+      if (!alive()) return;
       pushRecent({ kind: "gift", user: e.user, text: `${e.giftName}${e.num > 1 ? " ×" + e.num : ""}` }, session);
-      const r = inter ? inter.handleGift(e) : null;
+      const r = myInter ? myInter.handleGift(e) : null;
       if (r && r.ok && typeof app.letAiReply === "function") void app.letAiReply("gift", e);
     },
     onSuperChat: (e) => {
+      if (!alive()) return;
       pushRecent({ kind: "superchat", user: e.user, text: e.text || `¥${e.price}` }, session);
-      const r = inter ? inter.handleSuperChat(e) : null;
+      const r = myInter ? myInter.handleSuperChat(e) : null;
       if (r && r.ok && typeof app.letAiReply === "function") void app.letAiReply("superChat", e);
     },
     onEnter: (e) => {
+      if (!alive()) return;
       pushRecent({ kind: "enter", user: e.user }, session);
-      const r = inter ? inter.handleEnter(e) : null;
+      const r = myInter ? myInter.handleEnter(e) : null;
       if (r && r.ok && typeof app.letAiReply === "function") void app.letAiReply("enter", e);
     },
     onFollow: (e) => {
+      if (!alive()) return;
       pushRecent({ kind: "follow", user: e.user }, session);
-      const r = inter ? inter.handleEnter(e) : null;
+      const r = myInter ? myInter.handleEnter(e) : null;
       if (r && r.ok && typeof app.letAiReply === "function") void app.letAiReply("enter", e);
     },
     onGuard: (e) => {
+      if (!alive()) return;
       pushRecent({ kind: "guard", user: e.user, text: `guard_level=${e.guardLevel}` }, session);
-      const r = inter ? inter.handleGuard(e) : null;
+      const r = myInter ? myInter.handleGuard(e) : null;
       if (r && r.ok && typeof app.letAiReply === "function") void app.letAiReply("guard", e);
     },
     onLike: (e) => {
-      if (inter) inter.handleLike(e);
+      if (!alive()) return;
+      if (myInter) myInter.handleLike(e);
     },
   });
 }

@@ -148,7 +148,7 @@ function makePluginCtx(options = {}) {
         port,
         autoStart: false,
         danmaku: options.danmaku || { enabled: false, roomId: 0, blockKeywords: [] },
-        ai: { enabled: false, llm: {}, tts: {}, reply: {} },
+        ai: options.ai || { enabled: false, llm: {}, tts: {}, reply: {} },
       },
     },
   };
@@ -3047,5 +3047,162 @@ describe("批 A4.2.8 · 停用期间换会话不得清掉新会话的持久化�
     await PLUGIN.unregister(last);
     assert.equal(PLUGIN.__test.getSession(), null);
     assert.equal(PLUGIN.__test.getStateOwner(), null, "停干净后归属也要清空");
+  });
+});
+
+/* ---------------------------------------------------------- A4.2.9 */
+
+/**
+ * 旧会话弹幕回调的隔离（PR #41 A4.2.8 后续审查）。
+ *
+ * wireDanmaku 只在 pushRecent 里带了会话守卫；回调后面读的是模块级 inter /
+ * aiEngine。旧桥的 message 事件在 stop() 之后仍可能排在事件循环里触发时，
+ * 新会话已经注册好了，于是旧事件会打进新会话的互动引擎、AI 与气泡。
+ *
+ * 用例构造：A 起服务 → 停用 A → B 起服务 → 手动触发 A 的旧桥回调。
+ * 断言 B 的互动引擎 / AI / recent 全部没有收到，且 B 自己的事件照常处理。
+ */
+describe("批 A4.2.9 · 旧会话的弹幕回调不得打到新会话", () => {
+  afterEach(async () => {
+    await cleanupPlugin();
+  });
+
+  const DANMAKU = { enabled: true, roomId: 1001, blockKeywords: [] };
+
+  /** 桥接替身：记下每次创建的 opts；stop 之后回调仍可被测试手动触发 */
+  function makeCapturingBridgeFactory() {
+    const bridges = [];
+    const factory = (opts) => {
+      const rec = { opts, stopped: 0 };
+      bridges.push(rec);
+      return {
+        stop() {
+          rec.stopped += 1;
+        },
+      };
+    };
+    return { bridges, factory };
+  }
+
+  function fireAll(rec, prefix) {
+    const e = { user: prefix, uid: 1, at: Date.now() };
+    rec.opts.onDanmaku({ ...e, text: `${prefix}-danmaku` });
+    rec.opts.onGift({ ...e, giftName: `${prefix}-gift`, num: 1, price: 10 });
+    rec.opts.onSuperChat({ ...e, text: `${prefix}-sc`, price: 30 });
+    rec.opts.onEnter(e);
+    rec.opts.onFollow(e);
+    rec.opts.onGuard({ ...e, guardLevel: 3, num: 1 });
+    rec.opts.onLike(e);
+  }
+
+  function spyInteraction(engine) {
+    const hits = {
+      handleDanmaku: 0,
+      handleGift: 0,
+      handleSuperChat: 0,
+      handleEnter: 0,
+      handleGuard: 0,
+      handleLike: 0,
+    };
+    for (const name of Object.keys(hits)) {
+      const orig = engine[name].bind(engine);
+      engine[name] = (...args) => {
+        hits[name] += 1;
+        return orig(...args);
+      };
+    }
+    return hits;
+  }
+
+  test("A 注销后 B 注册：A 的旧回调不进 B 的互动引擎、不触发 AI、不进 recent；B 自己的事件正常", async () => {
+    PLUGIN.__test.setServerFactory(makeFakeServerFactory().factory);
+    const capturer = makeCapturingBridgeFactory();
+    PLUGIN.__test.setDanmakuFactory(capturer.factory);
+
+    // A：注册并启动
+    await PLUGIN.register(makePluginCtx({ port: 18921, danmaku: DANMAKU }).ctx);
+    const sessionA = PLUGIN.__test.getSession();
+    await PLUGIN.__test.startLive(sessionA);
+    assert.equal(capturer.bridges.length, 1, "A 应当建了一条弹幕桥");
+    const bridgeA = capturer.bridges[0];
+
+    // 注销 A
+    await PLUGIN.unregister(sessionA);
+    assert.equal(bridgeA.stopped, 1, "A 的弹幕桥应当被 stop");
+
+    // B：在旧桥仍可能冒出迟到回调的时候注册并启动
+    const AI_ON = {
+      enabled: true,
+      llm: { baseUrl: "http://127.0.0.1:9/v1", model: "test-model", apiKey: "test-key" },
+      tts: {},
+      reply: {},
+    };
+    await PLUGIN.register(makePluginCtx({ port: 18922, danmaku: DANMAKU, ai: AI_ON }).ctx);
+    const sessionB = PLUGIN.__test.getSession();
+    assert.notEqual(sessionB, sessionA);
+    await PLUGIN.__test.startLive(sessionB);
+    assert.equal(capturer.bridges.length, 2, "B 应当建了自己的弹幕桥");
+    const bridgeB = capturer.bridges[1];
+
+    const bApp = PLUGIN.__test.getRuntime().live.app;
+    const bEngine = bApp.interaction;
+    assert.ok(bEngine, "B 应当有自己的互动引擎");
+
+    const hits = spyInteraction(bEngine);
+
+    // 旧 app.letAiReply 若读到的是模块级 aiEngine，就会打到 B 这份上
+    const aiCalls = [];
+    assert.equal(bApp.ai.enabled, true, "测试替身 B 的 AI 应当处于启用态");
+    bApp.ai.willHandle = () => true;
+    bApp.ai.handle = (...args) => {
+      aiCalls.push(args);
+      return null;
+    };
+
+    const beforeRecent = PLUGIN.__test.getRecentCount();
+
+    // 关键动作：触发 A 的旧桥回调（真实 WebSocket message 在 stop 后仍可能已排队）
+    fireAll(bridgeA, "oldA");
+    await tick();
+
+    assert.deepEqual(
+      hits,
+      {
+        handleDanmaku: 0,
+        handleGift: 0,
+        handleSuperChat: 0,
+        handleEnter: 0,
+        handleGuard: 0,
+        handleLike: 0,
+      },
+      "旧会话事件不得进入 B 的互动引擎",
+    );
+    assert.equal(aiCalls.length, 0, "旧会话回调不得触发 B 的 AI 回复");
+    assert.equal(PLUGIN.__test.getRecentCount(), beforeRecent, "旧会话事件不得写进 B 的 recent");
+
+    const statsAfterOld = bEngine.stats();
+    assert.equal(statsAfterOld.danmaku, 0, "旧弹幕不应计入 B 的统计");
+    assert.equal(statsAfterOld.gifts, 0, "旧礼物不应计入 B 的统计");
+    assert.equal(statsAfterOld.superChats, 0, "旧醒目留言不应计入 B 的统计");
+    assert.equal(statsAfterOld.enters, 0, "旧进场 / 关注不应计入 B 的统计");
+    assert.equal(statsAfterOld.guards, 0, "旧上舰不应计入 B 的统计");
+    assert.equal(statsAfterOld.likes, 0, "旧点赞不应计入 B 的统计");
+
+    // B 自己的事件仍要完整处理，顺序与行为不变
+    fireAll(bridgeB, "newB");
+    await tick();
+
+    assert.equal(hits.handleDanmaku, 1, "B 自己的弹幕要进互动引擎");
+    assert.equal(hits.handleGift, 1, "B 自己的礼物要进互动引擎");
+    assert.equal(hits.handleSuperChat, 1, "B 自己的醒目留言要进互动引擎");
+    assert.equal(hits.handleEnter, 2, "B 自己的进场与关注都要进互动引擎");
+    assert.equal(hits.handleGuard, 1, "B 自己的上舰要进互动引擎");
+    assert.equal(hits.handleLike, 1, "B 自己的点赞要进互动引擎");
+    assert.ok(aiCalls.length >= 1, "B 自己的事件应当照常走到 AI");
+    assert.equal(
+      PLUGIN.__test.getRecentCount(),
+      beforeRecent + 6,
+      "B 自己的事件应当进 recent（点赞不记）",
+    );
   });
 });
