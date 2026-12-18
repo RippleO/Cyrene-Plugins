@@ -571,21 +571,16 @@ curl http://127.0.0.1:8848/api/stats
 
 ## 自检
 
-几个脚本，按需跑，都不需要开播。
+自检用的测试脚本只有两个，按需跑，都不需要开播。在 `plugins/bili-live-pet/` 目录下执行：
 
 | 命令 | 跑什么 | 耗时 |
 |---|---|---|
-| `node tools/test-plugin.cjs` | 插件入口、工具注册、服务启停、SSE（62 项，自己起停） | 约 8 秒 |
-| `node tools/test-security.cjs` | 接口鉴权、运行令牌、参考音频路径、配置完整性、真实持久化链路、弹幕拆包（78 项，自己起停） | 约 1 秒 |
-| `node tools/selftest.cjs` | 静态资源、接口、SSE 推送（要服务已在跑） | 几秒 |
-| `node tools/test-interact.cjs` | 互动规则的 44 项单元测试（不用起服务） | 1 秒 |
-| `node tools/test-e2e.cjs` | 起服务 + 演练弹幕 + 收 SSE + 查统计（27 项，自己关服务） | 约 15 秒 |
-| `node tools/test-ai.cjs` | AI 台词 / TTS / 降级 / 音频接口（39 项，用本地假服务，不花钱） | 约 2 秒 |
-| `node tools/test-audio.cjs` | 静音压缩 / 时长估算 / 参考音频截短（11 项，纯计算） | 1 秒 |
+| `node --test tools/test-batch-a4.cjs` | 会话生命周期与隔离、异步续体、服务所有权、互动引擎 GC、安装子进程与写锁（86 项，自己起停） | 约 2 秒 |
+| `node --test tools/test-security.cjs` | 接口鉴权、运行令牌、参考音频路径、配置完整性、真实持久化链路、弹幕负载解析与二进制帧拆包（82 项；没有符号链接权限的环境会跳过 1 项） | 约 1 秒 |
 
-互动规则改动之后至少跑一次 `test-interact`，它会把「关键词有没有触发、冷却有没有生效、礼物分级对不对」逐条验一遍。
+弹幕改动之后至少跑一次 `test-security`，它会把文本负载解析、二进制帧（ArrayBuffer / Blob）到拆包的路径逐条验一遍。
 
-`test-e2e` 用的是随机空闲端口，不会和你正在跑的 8848 打架。
+这两个脚本使用自带的测试服务或假服务，不会和你正在跑的 8848 打架。
 
 ---
 
@@ -716,11 +711,8 @@ bili-live-pet/
     models/cyrene/       模型本体
     voice-ref/ref-5s.wav 音色克隆用的 5 秒参考音频
   tools/
-    selftest.cjs         自检（要服务在跑）
-    test-interact.cjs    互动规则单测
-    test-e2e.cjs         端到端验证
-    test-ai.cjs          AI 台词 / TTS / 降级验证
-    test-audio.cjs       静音压缩 / 时长估算验证
+    test-batch-a4.cjs   会话生命周期、服务启停、互动 GC 等回归
+    test-security.cjs   接口鉴权、配置校验、弹幕解析等安全回归
     add_to_livehime.cjs  往直播姬场景里加源
     livehime-target.cjs  定位场景集合、多账号时要求点名
     install-to-livehime.cjs  一键装进直播姬

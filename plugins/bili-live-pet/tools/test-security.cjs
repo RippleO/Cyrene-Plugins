@@ -1011,6 +1011,18 @@ describe("弹幕负载解析（danmaku.cjs）", () => {
 
   const danmakuMsg = (text, user) => ({ cmd: "DANMU_MSG", info: [[], text, [123, user]] });
 
+  /** 拼一个 B 站弹幕协议包：16 字节头 + 负载 */
+  function makePacket(op, body, ver = 0) {
+    const payload = Buffer.isBuffer(body) ? body : Buffer.from(String(body), "utf8");
+    const head = Buffer.alloc(16);
+    head.writeInt32BE(16 + payload.length, 0);
+    head.writeInt16BE(16, 4);
+    head.writeInt16BE(ver, 6);
+    head.writeInt32BE(op, 8);
+    head.writeInt32BE(1, 12);
+    return Buffer.concat([head, payload]);
+  }
+
   test("普通弹幕正常触发回调", () => {
     const { sink, seen } = makeSink();
     sink.handlePayloadText(JSON.stringify(danmakuMsg("你好", "小明")));
@@ -1057,6 +1069,52 @@ describe("弹幕负载解析（danmaku.cjs）", () => {
     assert.equal(sink.splitJsonDocuments('[{"a":"}{"}]').length, 1);
     assert.equal(sink.splitJsonDocuments('{"a":"x"} {"b":"y"}').length, 2);
     assert.equal(sink.splitJsonDocuments('{"a":{"b":"}"}}').length, 1, "嵌套与字符串里的 } 都不能提前收尾");
+  });
+
+  test("二进制帧从 ArrayBuffer 接收后能拆到 splitPackets", async () => {
+    const { sink } = makeSink();
+    const payload = JSON.stringify(danmakuMsg("二进制你好", "小明"));
+    const frame = makePacket(5, payload);
+    const ab = frame.buffer.slice(frame.byteOffset, frame.byteOffset + frame.byteLength);
+    const packets = await sink.readPackets(ab);
+    assert.equal(packets.length, 1, "一个包应当拆出一条");
+    assert.equal(packets[0].op, 5);
+    assert.equal(packets[0].ver, 0);
+    assert.equal(packets[0].body.toString("utf8"), payload);
+  });
+
+  test("二进制帧以 Blob 交付时同样能拆到 splitPackets（Node 24 默认 binaryType）", async () => {
+    const { sink } = makeSink();
+    const payload = JSON.stringify(danmakuMsg("Blob 帧", "小明"));
+    const frame = makePacket(5, payload);
+    const packets = await sink.readPackets(new Blob([frame]));
+    assert.equal(packets.length, 1);
+    assert.equal(packets[0].op, 5);
+    assert.equal(packets[0].body.toString("utf8"), payload);
+  });
+
+  test("一帧里并排多个二进制包时 splitPackets 全部拆出", async () => {
+    const { sink } = makeSink();
+    const first = JSON.stringify(danmakuMsg("第一条", "A"));
+    const second = JSON.stringify(danmakuMsg("第二条", "B"));
+    const frame = Buffer.concat([makePacket(5, first), makePacket(5, second)]);
+    const packets = await sink.readPackets(new Blob([frame]));
+    assert.equal(packets.length, 2, "两个首尾相连的包都要拆出来");
+    assert.deepEqual(
+      packets.map((p) => p.body.toString("utf8")),
+      [first, second],
+    );
+  });
+
+  test("无法转换的帧数据直接报错，不吞掉异常假装解析成功", async () => {
+    const { sink } = makeSink();
+    await assert.rejects(() => sink.readPackets({ nope: true }), /不支持的弹幕帧数据类型/);
+    const brokenBlob = {
+      arrayBuffer: async () => {
+        throw new Error("blob 读取失败");
+      },
+    };
+    await assert.rejects(() => sink.readPackets(brokenBlob), /blob 读取失败/);
   });
 
   test("非法 JSON 不会抛错，也不会触发回调", () => {

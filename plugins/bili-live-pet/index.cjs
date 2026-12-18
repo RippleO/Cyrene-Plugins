@@ -1879,7 +1879,7 @@ function buildTools(session) {
       description:
         "往哔哩哔哩直播姬的场景里加一个「昔涟挂件」浏览器源，指向本地服务。用户说「帮我装进直播姬」「直播姬里没有她」「装好了但没显示」时使用。需要直播姬已退出才写配置，否则改完会被覆盖。",
       enabled: true,
-      risk: "safe",
+      risk: "fs-write",
       effectKind: "write",
       inputSchema: {
         type: "object",

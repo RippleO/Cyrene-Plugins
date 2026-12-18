@@ -104,7 +104,7 @@ function startDanmakuBridge(opts = {}) {
    * 测试因此走的是同一条实现，不是在测试里另抄一份解析逻辑。
    */
   if (opts.__testSink) {
-    return { stop() {}, get roomId() { return 0; }, handlePayloadText, splitJsonDocuments };
+    return { stop() {}, get roomId() { return 0; }, handlePayloadText, splitJsonDocuments, readPackets };
   }
 
   if (!roomInput) {
@@ -202,6 +202,28 @@ function startDanmakuBridge(opts = {}) {
       if (rest) out.push(rest);
     }
     return out;
+  }
+
+  /**
+   * 把 WebSocket 交付的消息数据统一转成 Buffer。
+   *
+   * Node 24 的 WebSocket 把二进制帧按 binaryType 交付，默认是 Blob；连接初始化
+   * 时已经把 binaryType 设成 "arraybuffer"，这里再把 Blob 显式接住（以及
+   * ArrayBuffer / TypedArray / DataView / Buffer），以免某条路径掉成 Blob 后
+   * 整帧被丢掉。不认识的类型直接抛错，交给上层记日志，不吞掉转换异常假装解析成功。
+   */
+  async function toFrameBuffer(data) {
+    if (Buffer.isBuffer(data)) return data;
+    if (data instanceof ArrayBuffer) return Buffer.from(data);
+    if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+    if (typeof data === "string") return Buffer.from(data, "utf8");
+    if (data && typeof data.arrayBuffer === "function") return Buffer.from(await data.arrayBuffer());
+    throw new TypeError(`不支持的弹幕帧数据类型：${Object.prototype.toString.call(data)}`);
+  }
+
+  /** 从 WebSocket 收到的原始数据到 splitPackets；转换失败会 reject */
+  async function readPackets(data) {
+    return splitPackets(await toFrameBuffer(data));
   }
 
   /** 解出来的明文可能又是一串包，递归拆 */
@@ -480,35 +502,38 @@ function startDanmakuBridge(opts = {}) {
     status("online", `房间 ${realRoomId}`);
 
     let authOk = false;
+    /** 同一连接的消息按到达顺序处理：Blob 转换是异步的，不能并行乱序 */
+    let messageQueue = Promise.resolve();
 
     socket.addEventListener("message", (ev) => {
-      let buf;
-      try {
-        if (ev.data instanceof ArrayBuffer) buf = Buffer.from(ev.data);
-        else buf = Buffer.from(ev.data);
-      } catch {
-        return;
-      }
+      messageQueue = messageQueue
+        .then(async () => {
+          const packets = await readPackets(ev.data);
 
-      for (const packet of splitPackets(buf)) {
-        if (packet.op === OP_AUTH_REPLY) {
-          authOk = true;
-          retry = 0;
-          status("online", "弹幕已接入");
-          continue;
-        }
-        if (packet.op === OP_HEARTBEAT_REPLY) continue;
-        if (packet.op !== OP_MESSAGE) continue;
+          for (const packet of packets) {
+            if (packet.op === OP_AUTH_REPLY) {
+              authOk = true;
+              retry = 0;
+              status("online", "弹幕已接入");
+              continue;
+            }
+            if (packet.op === OP_HEARTBEAT_REPLY) continue;
+            if (packet.op !== OP_MESSAGE) continue;
 
-        let texts = [];
-        try {
-          texts = parseBody(packet);
-        } catch (e) {
-          log("解包失败", e && e.message ? e.message : String(e));
-          continue;
-        }
-        for (const text of texts) handlePayloadText(text);
-      }
+            let texts = [];
+            try {
+              texts = parseBody(packet);
+            } catch (e) {
+              log("解包失败", e && e.message ? e.message : String(e));
+              continue;
+            }
+            for (const text of texts) handlePayloadText(text);
+          }
+        })
+        .catch((e) => {
+          // 转换失败要留痕，不能当成空帧悄悄过去
+          log("处理弹幕消息出错", e && e.message ? e.message : String(e));
+        });
     });
 
     socket.addEventListener("close", () => {
